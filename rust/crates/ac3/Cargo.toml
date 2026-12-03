@@ -1,0 +1,33 @@
+[package]
+name = "ac3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "AC3-X: five-layer thesis cipher + AES-256-GCM FIPS core, in Rust"
+keywords = ["cryptography", "encryption", "aes", "hkdf", "ac3"]
+categories = ["cryptography"]
+
+[dependencies]
+aes.workspace = true
+aes-gcm.workspace = true
+base64.workspace = true
+cmac.workspace = true
+ctr.workspace = true
+hex.workspace = true
+hmac.workspace = true
+log.workspace = true
+rand.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

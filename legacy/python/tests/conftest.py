@@ -6,8 +6,9 @@ from pathlib import Path
 
 import pytest
 
-# Make the project root importable regardless of how pytest is invoked.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+# Make the Python reference root (legacy/python) importable regardless of how
+# pytest is invoked.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ac3 import AC3Cipher  # noqa: E402
 

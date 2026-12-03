@@ -1,0 +1,17 @@
+[package]
+name = "ac3-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "AC3-X command-line interface"
+
+[[bin]]
+name = "ac3"
+path = "src/main.rs"
+
+[dependencies]
+ac3.workspace = true
+clap.workspace = true
+hex.workspace = true

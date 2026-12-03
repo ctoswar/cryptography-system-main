@@ -11,6 +11,9 @@ __pycache__/
 .venv/
 venv/
 
+# Rust build output
+rust/target/
+
 # IDE
 .idea/
 .vscode/
