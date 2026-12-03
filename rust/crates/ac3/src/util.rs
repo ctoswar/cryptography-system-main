@@ -1,5 +1,5 @@
-//! Small shared primitives: base64url, HMAC/HKDF, randomness, constant-time
-//! comparison, and strict I/O helpers.
+//! Small shared primitives: base64url, HMAC/HKDF, randomness, byte equality,
+//! and strict I/O helpers.
 
 use std::io::Read;
 
@@ -152,7 +152,7 @@ pub(crate) fn b64d(text: &str, what: &str) -> Result<Vec<u8>> {
     Ok(raw)
 }
 
-/// Constant-time byte equality.
+/// Byte equality using `subtle::ConstantTimeEq`.
 pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;

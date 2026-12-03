@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "AC3-X: five-layer thesis cipher + AES-256-GCM FIPS core, in Rust"
+description = "AC3-X: Rebuilding a Broken Thesis Cipher in Rust - core library"
 keywords = ["cryptography", "encryption", "aes", "hkdf", "ac3"]
 categories = ["cryptography"]
 

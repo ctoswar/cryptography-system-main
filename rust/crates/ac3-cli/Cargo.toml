@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "AC3-X command-line interface"
+description = "AC3-X: Rebuilding a Broken Thesis Cipher in Rust - command-line interface"
 
 [[bin]]
 name = "ac3"

@@ -1,4 +1,4 @@
-//! AC3-X (v5) — Rust implementation.
+//! AC3-X (v5.0.0) — Rust implementation.
 //!
 //! This crate is a byte-compatible rewrite of the Python reference
 //! implementation.  Envelope formats, key schedules, labels, and the SPEC
@@ -7,7 +7,7 @@
 //!
 //! Public surface:
 //!
-//! * [`FipsCipher`] — FIPS-grade production mode (`AC3F`, AES-256-GCM)
+//! * [`FipsCipher`] — AES-256-GCM mode (`AC3F`)
 //! * [`Ac3Cipher`] — classic thesis pipeline (`AC3X` text + `AC3X3`/`AC3X4`
 //!   streams)
 //! * [`SivCipher`] — nonce-misuse-resistant mode (`AC3S`, RFC 5297)

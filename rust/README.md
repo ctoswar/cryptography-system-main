@@ -1,10 +1,9 @@
 # AC3-X — Rust workspace
 
-Byte-compatible Rust implementation of the AC3-X cryptography system. The
-original Python implementation is retained under
-[`../legacy/python/`](../legacy/python/) as a deprecated reference; this
-workspace is the supported implementation and emits/accepts exactly the same
-envelopes, streams, keys, and CLI/HTTP behaviour.
+Rust implementation of AC3-X. Shared envelopes and streams are checked for
+Python interoperability; the Rust-only `AC3P` passphrase envelope has no
+Python equivalent. The original Python implementation is retained under
+[`../legacy/python/`](../legacy/python/) as a deprecated reference.
 
 See [`../RUST-REWRITE.md`](../RUST-REWRITE.md) for the full change log,
 architecture, Python→Rust API map, intentional deviations, and verification
@@ -21,7 +20,7 @@ conformance/        Python vector generator and cross-language interop harness
 
 ## Build and test
 
-Requires stable Rust (1.75+) and Cargo.
+Requires stable Rust 1.88 or newer and Cargo.
 
 ```bash
 cargo build --workspace --release
@@ -45,8 +44,9 @@ cargo run -p ac3-cli -- decrypt-file video.mp4.ac3
 cargo run -p ac3-cli -- keygen --rotate
 ```
 
-Defaults match the Python CLI: `classic` for text, `fips` for files. Use
-`--env PATH`, `--mode`, and `--chunk-size` as needed.
+Defaults match the Python CLI: `classic` for text, `fips` for files. Rust also
+adds passphrase text encryption and the `migrate` command; see the root README
+for examples.
 
 ## Server
 
@@ -92,5 +92,6 @@ cargo build -p ac3-cli --manifest-path rust/Cargo.toml
 python rust/conformance/interop_check.py
 ```
 
-The harness runs both implementations as black boxes and checks every text mode
-and both file-stream modes in both directions.
+The harness runs both implementations as black boxes and checks shared text
+modes and both shared file-stream modes in both directions. `AC3P` is
+Rust-only.

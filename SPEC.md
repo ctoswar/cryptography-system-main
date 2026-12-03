@@ -1,29 +1,32 @@
-# AC3-X Specification — Version 4
+# AC3-X Specification — Version 5.0.0
 
-**Status:** stable · **Supersedes:** AC3 v2 (`AC3v2.`, `AC3V2`) — clean break, no backward compatibility. v4 is an **additive** revision: every v3 format parses exactly as before, and new modes/key-ID fields are optional extensions.
+**Status:** current for the Rust 5.0.0 workspace. Version 5 adds the `AC3F`
+AES-256-GCM mode and Rust-only `AC3P` passphrase mode. Existing shared format
+prefixes and layouts remain unchanged.
 
-**Standards position:** AC3-X *composes* standard primitives in a provably
-secure pattern (encrypt-then-MAC) with formal vector-verified specifications
-— but as a custom construction without independent review it does **not**
-claim parity with a FIPS-standard primitive. The comparative study and the
-full annotated bibliography live in docs/REFERENCES.md.
+**Standards position:** AC3-X uses standard cryptographic primitives and
+specifies their composition, but the complete construction has not received
+independent review. Conformance vectors check implementation outputs; they do
+not prove the construction's security. The comparative study and bibliography
+are in `docs/REFERENCES.md`.
 
-AC3-X is a hybrid authenticated-encryption scheme: the five-layer AC3 thesis
-pipeline with its XOR keystream engine replaced by **AES-256-CTR**, composed
-with **HMAC-SHA256** in the provably-secure encrypt-then-MAC order.
+The `classic` mode is a custom authenticated-encryption construction based on
+the five-layer AC3 thesis pipeline, with its XOR keystream engine replaced by
+**AES-256-CTR** and integrity tags produced with **HMAC-SHA256** in
+encrypt-then-MAC order.
 
-## 1. Standard primitives and security claims
+## 1. Standard primitives and design properties
 
 | Primitive | Reference | Role |
 |---|---|---|
 | AES-256-CTR | NIST SP 800-38A | confidentiality (both XOR passes) |
 | HMAC-SHA256 | FIPS 198-1, RFC 2104 | integrity & authenticity |
 | HKDF-SHA256 | RFC 5869 | all subkeys from (master key, nonce) |
-| Encrypt-then-MAC | Bellare–Namprempre 2000 | composition order (provably secure) |
+| Encrypt-then-MAC | Bellare–Namprempre 2000 | composition order |
 
-**What AC3-X claims:** confidentiality and integrity anchored entirely in the
-standard primitives above, given (a) a secret 256-bit master key, (b) a unique
-16-byte nonce per message, and (c) an unmodified implementation.
+The classic format is designed to provide confidentiality and integrity when
+used with a secret 256-bit master key and a fresh 16-byte nonce per message.
+This design statement is not a proof or an independent review.
 
 **What AC3-X does not claim:** the Caesar/transposition layers add *no*
 provable cryptographic strength. They are retained for architectural
@@ -98,7 +101,8 @@ Encryption of plaintext string `m` (UTF-8 encoded → `P`):
 4. tag  = HMAC-SHA256(Km, 0x03 || N || body)       # encrypt-then-MAC
 ```
 
-Decryption verifies the tag **before** any decryption (constant-time compare),
+Decryption verifies the tag **before** any decryption (using the `subtle`
+crate's byte-equality helper),
 then inverts the layers and checks the framed version byte and declared
 length. Tampering with any region — nonce, body, or tag — raises an integrity
 error; no malleability and no plaintext release.
@@ -126,7 +130,7 @@ for each frame: mac.update(flag || len || C5_chunk)
 stream_tag = mac.finalize()
 ```
 
-This single construction defeats every structural attack:
+The classic stream format is tested against the following structural attacks:
 
 | Attack | Why it fails |
 |---|---|
@@ -187,8 +191,7 @@ asserts exactly this in `legacy/python/tests/test_hybrid.py`.)
 | Text prefix | `AC3v2.` | `AC3X.` |
 | Binary format | one-shot magic `AC3V2\x01` | chunked stream `AC3X3\x01` + running MAC |
 | MAC | HMAC over version\|\|nonce\|\|body | same (text) + full stream transcript (files) |
-| File memory | whole file in RAM | constant (~one chunk) |
-| Throughput | ~3.7 MB/s | ~150–200 MB/s (AES-NI) |
+| File processing | whole-file processing | chunk-based streaming |
 | Legacy decrypt | — | rejected with an explicit re-encrypt error |
 
 ## 8. v4 additions — key rotation, SIV, sessions
@@ -249,10 +252,10 @@ bind              = HMAC-SHA256(HMAC-SHA256(master, "ac3x/v5/session-bind"),
 mac               = inner_tag(32) || bind(16)
 ```
 
-The recipient verifies the bind (constant-time) before decrypting: the
-handshake is authenticated by the symmetric master key, blocking forged
-envelopes and MITM substitution in the shared-master deployment. Pre-HPKE
-(v4 salt-based) session envelopes remain decryptable via a legacy fallback.
+The recipient verifies the bind before inner decryption. The bind is intended
+to associate the session envelope with the shared master key; this custom
+protocol composition has not received an independent analysis. Pre-HPKE (v4
+salt-based) session envelopes remain decryptable via a legacy fallback.
 
 **Conformance:** the HPKE implementation is verified byte-for-byte against
 the RFC 9180 **Appendix A.7.1** published vectors (key derivation,
@@ -260,7 +263,7 @@ encapsulation shared secret, key schedule, exporter secret, and all three
 exported values) — `legacy/python/tests/test_hpke.py`. This is an IETF-vector conformance
 claim, not a self-assessment.
 
-**Honest security scope — read before citing:**
+**Scope limitations:**
 
 - This is **key separation and public-key encryption**, **not strict forward
   secrecy**. An ECIES-style handshake against a static recipient key does not
@@ -269,42 +272,34 @@ claim, not a self-assessment.
 - True forward secrecy requires a symmetric ratchet that destroys past keys —
   which directly conflicts with this design's founding principle of permanent
   decryptability. That trade-off is documented, not hidden.
-- The ephemeral secret is discarded after encryption; CPython cannot
-  guarantee memory zeroization.
+- The Rust implementation uses `zeroize` wrappers for secret-bearing buffers;
+  this does not establish OS-level erasure. The deprecated Python reference
+  makes no memory-erasure guarantee.
 - Cross-party *authentication* (signatures instead of the symmetric bind) is
-  future work; the bind presumes the shared master of the symmetric deployment.
+  not implemented; the bind presumes the shared master of the symmetric
+  deployment.
 
 ### 8.3.1 Key commitment
 
-Key commitment (Bellare & Hoang 2022, ePrint 2022/268) asks: can one
-ciphertext verify under two different keys? For the classic envelope the tag
-is `HMAC-SHA256(Km, ...)` where `Km` is determined by the master key through
-HKDF — producing a token valid under two chosen masters requires an
-HMAC-SHA256 collision (about 2^128 work), so the classic envelope **is
-key-committing up to generic HMAC security**. The session mode additionally
-binds the envelope to the master via the handshake bind tag. This matters
-because non-committing AEAD enables partitioning-oracle attacks (NDSS 2022)
-— the analysis here closes that question for AC3-X's layers.
+Key commitment asks whether one ciphertext can be accepted under more than
+one key. The Rust `fips` and passphrase envelopes include an additional HMAC
+commitment tag, checked before GCM decryption. The classic and session formats
+use their documented HMAC transcripts. These implementation details and tests
+are not a formal key-commitment proof for the complete AC3-X constructions.
 
 ### 8.4 Performance characteristics (why the measured ceiling is honest)
 
-The classic pipeline performs ~5 full-buffer passes per byte (Caesar
-translate, AES-CTR, column gather + join, AES-CTR, HMAC). On CPython +
-OpenSSL this lands at **161–242 MB/s** (see
-`legacy/python/evaluation/results/benchmarks.json`) — CPU- and memory-bandwidth-bound, not
-algorithmically improvable without changing the layer structure or adding
-parallelism (chunk transforms are independent; the stream MAC is sequential —
-parallel execution is a documented future direction, not implemented).
-Latency for small messages (~0.11 ms p50) is dominated by the per-message
-HKDF schedule and two CTR context setups. SIV mode adds one CMAC pass;
-session mode adds one X25519 operation plus one HKDF per message.
+Historical **Python reference (legacy)** results and their environment are
+summarized in [`docs/evaluation.md`](docs/evaluation.md). They are not Rust
+measurements. Rust results are listed separately in
+[`docs/results/rust-benchmarks.md`](docs/results/rust-benchmarks.md).
 
-## 9. FIPS mode (v5) - the production layer
+## 9. FIPS mode (v5)
 
 New envelope families `AC3F.<nonce12>.<output>[.<keyid>]` (text) and the
-`AC3F1` chunked stream (files), with **zero custom cryptographic
-construction**: every cryptographic operation is a FIPS-approved algorithm in
-a NIST-specified mode.
+`AC3F1` chunked stream (files) use AES-256-GCM with project-defined key
+derivation, commitment, and envelope handling. AES-GCM is a standardized AEAD;
+the AC3F envelope is not independently audited or FIPS 140 validated.
 
 ```
 text    key    = HKDF-SHA256(master, salt = nonce12, info = "ac3x/fips/v1/key", 32)
@@ -324,38 +319,30 @@ stream  header = "AC3F1" || keyid(4) || salt(16) || nonce_prefix(8) || chunk_siz
 | HMAC-SHA256 (key IDs) | FIPS 198-1 |
 | Envelope framing | non-cryptographic metadata |
 
-**Approved is not validated (must be stated).** FIPS 140-3 validation is a
-CMVP certification of a specific implementation - no Python library
-qualifies. The precise claim: *uses FIPS-approved algorithms in
-NIST-specified modes, structured so a future module validation of the
-primitive layer would cover all cryptographic operations.*
+**Approved algorithms are not a validated module.** FIPS 140-3 validation is
+a CMVP certification of a specific implementation. This project has no FIPS
+140 validation claim.
 
-**Key commitment (closed in v5.1).** GCM alone is not key-committing
+**Key commitment (included in v5.0.0).** GCM alone is not key-committing
 (Bellare & Hoang 2022, ePrint 2022/268; NDSS 2022 partitioning-oracle
-literature). AC3-F closes this: a commitment tag
+literature). AC3F adds a commitment tag
 `HMAC-SHA256(commit_key, nonce || sealed)[:16]` (commit_key = HKDF from
 `ac3x/fips/v1/commit`) is appended to the GCM output (text) or to the stream
-trailer (files), verified in constant time before the plaintext is trusted.
-A ciphertext verifying under two masters now requires an HMAC-SHA256
-collision. SP 800-38D bounds are satisfied: per-message/per-stream
-HKDF-derived keys mean each GCM key encrypts exactly one message (or one
-stream with a 96-bit nonce space).
+trailer (files). The implementation verifies this tag before GCM decryption;
+this does not
+constitute an independent cryptographic analysis of the construction.
 
 **AAD binding:** the key ID is inside the GCM AAD - keyid substitution (even
 for a key the deployment knows) fails authentication. Chunk AADs bind the
 full header plus chunk index and flag, so reordering, truncation, splicing,
 flag flips, and trailing data all fail.
 
-**Performance:** GCM fuses authentication into the encryption pass (GHASH,
-hardware-accelerated) - one pass instead of the classic five, plus one HMAC
-pass for the commitment. Measured: 242 MB/s encrypt, 328 MB/s decrypt on the
-reference environment (100 MB file, constant memory) - about 1.8x the
-classic pipeline (161-242 MB/s).
+**Performance:** measured Rust results and environment details are recorded in
+[`docs/results/rust-benchmarks.md`](docs/results/rust-benchmarks.md).
 
-**Mode position:** FIPS mode is the production/default layer. The classic
-five-layer pipeline (`AC3X`) remains unchanged as the explicitly-labeled
-custom construction - the thesis identity whose security argument is
-educational, sitting beside a core whose every operation is citable.
+**Mode position:** the Rust CLI defaults to `fips` for file encryption. The
+classic five-layer pipeline (`AC3X`) remains available as the thesis-derived
+educational construction; neither mode has received an independent audit.
 
 ## 10. Passphrase text envelope (`AC3P`)
 

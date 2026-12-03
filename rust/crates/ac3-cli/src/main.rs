@@ -25,7 +25,7 @@ use ac3::{Ac3Error, CMainController, KeyManager, Mode, PassphraseCipher, Result}
 #[derive(Parser)]
 #[command(
     name = "ac3",
-    about = "AC3-X — five-layer thesis pipeline + FIPS-grade AES-256-GCM"
+    about = "AC3-X educational encryption modes, rebuilt from a thesis cipher in Rust"
 )]
 struct Cli {
     #[command(subcommand)]
