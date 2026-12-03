@@ -11,7 +11,7 @@ rust-version = "1.88"
 
 [workspace.dependencies]
 ac3 = { path = "crates/ac3" }
-aes = "0.8"
+aes = "0.9"
 aes-gcm = "0.10"
 argon2 = { version = "=0.5.3", default-features = false, features = ["alloc", "zeroize"] }
 base64 = "0.22"
