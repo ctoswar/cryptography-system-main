@@ -12,6 +12,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::error::{Ac3Error, Result};
 use crate::util::{hkdf_expand, hmac_sha256, random_array};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// DHKEM(X25519, HKDF-SHA256).
 pub const KEM_ID: u16 = 0x0020;
@@ -40,12 +41,12 @@ fn suite() -> Vec<u8> {
 }
 
 /// RFC 9180 §4: `Extract(salt, Labeled("HPKE-v1", suite, label, ikm))`.
-pub fn labeled_extract(salt: &[u8], label: &[u8], ikm: &[u8], suite: &[u8]) -> [u8; 32] {
+pub fn labeled_extract(salt: &[u8], label: &[u8], ikm: &[u8], suite: &[u8]) -> Zeroizing<[u8; 32]> {
     let mut data = HPKE_V1.to_vec();
     data.extend_from_slice(suite);
     data.extend_from_slice(label);
     data.extend_from_slice(ikm);
-    hmac_sha256(salt, &data)
+    Zeroizing::new(hmac_sha256(salt, &data))
 }
 
 /// RFC 9180 §4: `Expand(prk, Labeled("HPKE-v1", suite, label, info), L)`.
@@ -57,7 +58,7 @@ pub fn labeled_expand(
     info: &[u8],
     length: usize,
     suite: &[u8],
-) -> Result<Vec<u8>> {
+) -> Result<Zeroizing<Vec<u8>>> {
     let mut labeled =
         Vec::with_capacity(2 + HPKE_V1.len() + suite.len() + label.len() + info.len());
     labeled.extend_from_slice(&(length as u16).to_be_bytes());
@@ -69,18 +70,21 @@ pub fn labeled_expand(
 }
 
 /// RFC 9180 §7.1.4 `DeriveKeyPair` for X25519.
-pub fn derive_key_pair(ikm: &[u8]) -> Result<([u8; 32], [u8; 32])> {
+pub fn derive_key_pair(ikm: &[u8]) -> Result<(Zeroizing<[u8; 32]>, [u8; 32])> {
     let kem_suite = suite_kem();
     let dkp_prk = labeled_extract(b"", b"dkp_prk", ikm, &kem_suite);
-    let sk_bytes = labeled_expand(&dkp_prk, b"sk", b"", 32, &kem_suite)?;
-    let mut sk = [0u8; 32];
+    let sk_bytes = labeled_expand(&dkp_prk[..], b"sk", b"", 32, &kem_suite)?;
+    let mut sk = Zeroizing::new([0u8; 32]);
     sk.copy_from_slice(&sk_bytes);
-    let secret = StaticSecret::from(sk);
+    let secret = StaticSecret::from(*sk);
     let pk = PublicKey::from(&secret).to_bytes();
     Ok((sk, pk))
 }
 
-fn shared_secret_from_dh(dh: &x25519_dalek::SharedSecret, kem_context: &[u8]) -> Result<[u8; 32]> {
+fn shared_secret_from_dh(
+    dh: &x25519_dalek::SharedSecret,
+    kem_context: &[u8],
+) -> Result<Zeroizing<[u8; 32]>> {
     if !dh.was_contributory() {
         return Err(Ac3Error::InvalidKey(
             "X25519 produced a non-contributory (all-zero) shared secret.".into(),
@@ -89,13 +93,13 @@ fn shared_secret_from_dh(dh: &x25519_dalek::SharedSecret, kem_context: &[u8]) ->
     let kem_suite = suite_kem();
     let eae_prk = labeled_extract(b"", b"eae_prk", dh.as_bytes(), &kem_suite);
     let shared = labeled_expand(
-        &eae_prk,
+        &eae_prk[..],
         b"shared_secret",
         kem_context,
         N_SECRET,
         &kem_suite,
     )?;
-    let mut out = [0u8; N_SECRET];
+    let mut out = Zeroizing::new([0u8; N_SECRET]);
     out.copy_from_slice(&shared);
     Ok(out)
 }
@@ -103,7 +107,7 @@ fn shared_secret_from_dh(dh: &x25519_dalek::SharedSecret, kem_context: &[u8]) ->
 fn encap(
     recipient_pk: &[u8],
     ephemeral_ikm: Option<&[u8]>,
-) -> Result<([u8; 32], [u8; 32], StaticSecret)> {
+) -> Result<(Zeroizing<[u8; 32]>, [u8; 32], StaticSecret)> {
     if recipient_pk.len() != 32 {
         return Err(Ac3Error::InvalidKey(
             "recipient_pk must be a 32-byte X25519 public key.".into(),
@@ -113,10 +117,11 @@ fn encap(
     let (pk_em, secret) = match ephemeral_ikm {
         Some(ikm) => {
             let (sk, pk) = derive_key_pair(ikm)?;
-            (pk, StaticSecret::from(sk))
+            (pk, StaticSecret::from(*sk))
         }
         None => {
-            let secret = StaticSecret::from(random_array::<32>());
+            let raw_secret = Zeroizing::new(random_array::<32>());
+            let secret = StaticSecret::from(*raw_secret);
             let pk = PublicKey::from(&secret).to_bytes();
             (pk, secret)
         }
@@ -129,7 +134,7 @@ fn encap(
     Ok((shared, pk_em, secret))
 }
 
-fn decap(enc: &[u8], recipient_sk: &[u8; 32]) -> Result<([u8; 32], [u8; 32])> {
+fn decap(enc: &[u8], recipient_sk: &[u8; 32]) -> Result<(Zeroizing<[u8; 32]>, [u8; 32])> {
     if enc.len() != 32 {
         return Err(Ac3Error::InvalidKey(
             "enc must be a 32-byte X25519 public key.".into(),
@@ -147,17 +152,30 @@ fn decap(enc: &[u8], recipient_sk: &[u8; 32]) -> Result<([u8; 32], [u8; 32])> {
 }
 
 /// RFC 9180 §5.1 mode_base key schedule.
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct KeySchedule {
     /// `mode || psk_id_hash || info_hash`.
-    pub key_schedule_context: Vec<u8>,
+    pub key_schedule_context: Zeroizing<Vec<u8>>,
     /// Extracted secret.
-    pub secret: [u8; 32],
+    pub secret: Zeroizing<[u8; 32]>,
     /// AEAD key (empty for the Export-Only suite).
-    pub key: Vec<u8>,
+    pub key: Zeroizing<Vec<u8>>,
     /// AEAD base nonce (empty for the Export-Only suite).
-    pub base_nonce: Vec<u8>,
+    pub base_nonce: Zeroizing<Vec<u8>>,
     /// Exporter secret.
-    pub exporter_secret: Vec<u8>,
+    pub exporter_secret: Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for KeySchedule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeySchedule")
+            .field("key_schedule_context", &"[REDACTED]")
+            .field("secret", &"[REDACTED]")
+            .field("key", &"[REDACTED]")
+            .field("base_nonce", &"[REDACTED]")
+            .field("exporter_secret", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Run the mode_base key schedule.
@@ -167,16 +185,17 @@ pub fn key_schedule(shared_secret: &[u8], info: &[u8]) -> Result<KeySchedule> {
     let info_hash = labeled_extract(b"", b"info_hash", info, &hpke_suite);
     let mut ks_context = Vec::with_capacity(1 + 32 + 32);
     ks_context.push(MODE_BASE);
-    ks_context.extend_from_slice(&psk_id_hash);
-    ks_context.extend_from_slice(&info_hash);
+    ks_context.extend_from_slice(&psk_id_hash[..]);
+    ks_context.extend_from_slice(&info_hash[..]);
 
     let secret = labeled_extract(shared_secret, b"secret", b"", &hpke_suite);
-    let key = labeled_expand(&secret, b"key", &ks_context, 0, &hpke_suite)?;
-    let base_nonce = labeled_expand(&secret, b"base_nonce", &ks_context, 0, &hpke_suite)?;
-    let exporter_secret = labeled_expand(&secret, b"exp", &ks_context, N_EXPORTER, &hpke_suite)?;
+    let key = labeled_expand(&secret[..], b"key", &ks_context, 0, &hpke_suite)?;
+    let base_nonce = labeled_expand(&secret[..], b"base_nonce", &ks_context, 0, &hpke_suite)?;
+    let exporter_secret =
+        labeled_expand(&secret[..], b"exp", &ks_context, N_EXPORTER, &hpke_suite)?;
 
     Ok(KeySchedule {
-        key_schedule_context: ks_context,
+        key_schedule_context: Zeroizing::new(ks_context),
         secret,
         key,
         base_nonce,
@@ -185,41 +204,59 @@ pub fn key_schedule(shared_secret: &[u8], info: &[u8]) -> Result<KeySchedule> {
 }
 
 /// RFC 9180 §5.3 Export.
-pub fn export(exporter_secret: &[u8], exporter_context: &[u8], length: usize) -> Result<Vec<u8>> {
+pub fn export(
+    exporter_secret: &[u8],
+    exporter_context: &[u8],
+    length: usize,
+) -> Result<Zeroizing<Vec<u8>>> {
     labeled_expand(exporter_secret, b"sec", exporter_context, length, &suite())
 }
 
 /// The sender/receiver side of a base-mode HPKE context (export only).
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct HpkeContext {
     /// Ephemeral X25519 public key.
-    pub enc: Vec<u8>,
+    pub enc: Zeroizing<Vec<u8>>,
     /// Key schedule context.
-    pub key_schedule_context: Vec<u8>,
+    pub key_schedule_context: Zeroizing<Vec<u8>>,
     /// Extracted secret.
-    pub secret: [u8; 32],
+    pub secret: Zeroizing<[u8; 32]>,
     /// AEAD key (empty).
-    pub key: Vec<u8>,
+    pub key: Zeroizing<Vec<u8>>,
     /// AEAD base nonce (empty).
-    pub base_nonce: Vec<u8>,
+    pub base_nonce: Zeroizing<Vec<u8>>,
     /// Exporter secret.
-    pub exporter_secret: Vec<u8>,
+    pub exporter_secret: Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for HpkeContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HpkeContext")
+            .field("enc", &"[REDACTED]")
+            .field("key_schedule_context", &"[REDACTED]")
+            .field("secret", &"[REDACTED]")
+            .field("key", &"[REDACTED]")
+            .field("base_nonce", &"[REDACTED]")
+            .field("exporter_secret", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl HpkeContext {
     fn new(shared_secret: &[u8], info: &[u8], enc: &[u8]) -> Result<Self> {
         let schedule = key_schedule(shared_secret, info)?;
         Ok(Self {
-            enc: enc.to_vec(),
-            key_schedule_context: schedule.key_schedule_context,
-            secret: schedule.secret,
-            key: schedule.key,
-            base_nonce: schedule.base_nonce,
-            exporter_secret: schedule.exporter_secret,
+            enc: Zeroizing::new(enc.to_vec()),
+            key_schedule_context: schedule.key_schedule_context.clone(),
+            secret: schedule.secret.clone(),
+            key: schedule.key.clone(),
+            base_nonce: schedule.base_nonce.clone(),
+            exporter_secret: schedule.exporter_secret.clone(),
         })
     }
 
     /// Derive `length` bytes from the exporter.
-    pub fn export(&self, exporter_context: &[u8], length: usize) -> Result<Vec<u8>> {
+    pub fn export(&self, exporter_context: &[u8], length: usize) -> Result<Zeroizing<Vec<u8>>> {
         export(&self.exporter_secret, exporter_context, length)
     }
 }
@@ -234,14 +271,14 @@ pub fn setup_base_s(
     ephemeral_ikm: Option<&[u8]>,
 ) -> Result<(Vec<u8>, HpkeContext)> {
     let (shared, enc, _secret) = encap(recipient_pk, ephemeral_ikm)?;
-    let ctx = HpkeContext::new(&shared, info, &enc)?;
+    let ctx = HpkeContext::new(&shared[..], info, &enc)?;
     Ok((enc.to_vec(), ctx))
 }
 
 /// RFC 9180 §5.1.2 SetupBaseR.
 pub fn setup_base_r(enc: &[u8], recipient_sk: &[u8; 32], info: &[u8]) -> Result<HpkeContext> {
     let (shared, _pk_rm) = decap(enc, recipient_sk)?;
-    HpkeContext::new(&shared, info, enc)
+    HpkeContext::new(&shared[..], info, enc)
 }
 
 #[cfg(test)]

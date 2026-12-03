@@ -16,12 +16,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::core::{Ac3Cipher, DEFAULT_CHUNK_SIZE};
-use crate::error::{Ac3Error, Result};
+use crate::error::{decryption_failed, Ac3Error, Result};
 use crate::fips::FipsCipher;
 use crate::keys::KeyManager;
 use crate::session::SessionCipher;
 use crate::siv::SivCipher;
 use crate::util::random_bytes;
+use zeroize::Zeroizing;
 
 /// Suffix appended to encrypted files by default.
 pub const ENCRYPTED_SUFFIX: &str = ".ac3";
@@ -72,11 +73,20 @@ impl std::fmt::Display for Mode {
 
 /// Facade used by the CLI, the HTTP server, and tests.
 pub struct CMainController {
-    master: [u8; 32],
+    master: Zeroizing<[u8; 32]>,
     keys: Option<Arc<KeyManager>>,
     classic: Ac3Cipher,
     siv: SivCipher,
     fips: FipsCipher,
+}
+
+impl std::fmt::Debug for CMainController {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CMainController")
+            .field("master", &"[REDACTED]")
+            .field("keys", &self.keys.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 impl CMainController {
@@ -97,10 +107,10 @@ impl CMainController {
     pub fn from_key_manager(keys: Arc<KeyManager>) -> Self {
         let master = keys.master_key();
         Self {
-            master,
-            classic: Ac3Cipher::with_keys(master, Some(keys.clone())),
-            siv: SivCipher::with_keys(master, Some(keys.clone())),
-            fips: FipsCipher::with_keys(master, Some(keys.clone())),
+            master: master.clone(),
+            classic: Ac3Cipher::with_keys(*master, Some(keys.clone())),
+            siv: SivCipher::with_keys(*master, Some(keys.clone())),
+            fips: FipsCipher::with_keys(*master, Some(keys.clone())),
             keys: Some(keys),
         }
     }
@@ -108,7 +118,7 @@ impl CMainController {
     /// Build from a raw 32-byte master key (no archive, no session mode).
     pub fn from_raw_master(master: [u8; 32]) -> Self {
         Self {
-            master,
+            master: Zeroizing::new(master),
             classic: Ac3Cipher::from_master(master),
             siv: SivCipher::from_master(master),
             fips: FipsCipher::from_master(master),
@@ -117,8 +127,8 @@ impl CMainController {
     }
 
     /// The active master key.
-    pub fn master_key(&self) -> [u8; 32] {
-        self.master
+    pub fn master_key(&self) -> Zeroizing<[u8; 32]> {
+        self.master.clone()
     }
 
     /// The key manager, when this controller is archive-aware.
@@ -128,7 +138,7 @@ impl CMainController {
 
     fn session_cipher(&self) -> Result<SessionCipher> {
         match &self.keys {
-            Some(keys) => SessionCipher::new(self.master, keys.clone()),
+            Some(keys) => SessionCipher::new(*self.master, keys.clone()),
             None => Err(Ac3Error::InvalidKey(
                 "session mode requires an env-backed key store (X25519).".into(),
             )),
@@ -162,15 +172,18 @@ impl CMainController {
 
     /// Auto-detecting decrypt: the envelope prefix selects the mode.
     pub fn decrypt(&self, token: &str) -> Result<String> {
-        if token.starts_with("AC3S.") {
-            self.siv.decrypt(token)
-        } else if token.starts_with("AC3E.") {
-            self.session_cipher()?.decrypt(token)
-        } else if token.starts_with("AC3F.") {
-            self.fips.decrypt(token)
-        } else {
-            self.classic.decrypt(token)
-        }
+        (|| {
+            if token.starts_with("AC3S.") {
+                self.siv.decrypt(token)
+            } else if token.starts_with("AC3E.") {
+                self.session_cipher()?.decrypt(token)
+            } else if token.starts_with("AC3F.") {
+                self.fips.decrypt(token)
+            } else {
+                self.classic.decrypt(token)
+            }
+        })()
+        .map_err(decryption_failed)
     }
 
     // -- bytes --------------------------------------------------------------
@@ -199,6 +212,7 @@ impl CMainController {
         } else {
             self.classic.decrypt_bytes(blob)
         }
+        .map_err(decryption_failed)
     }
 
     // -- files --------------------------------------------------------------

@@ -198,6 +198,70 @@ fn classic_text_roundtrip_is_unique_and_tamper_evident() {
 }
 
 #[test]
+fn text_decrypt_errors_are_uniform_across_ciphertext_regions() {
+    let classic = Ac3Cipher::from_master(master());
+    let classic_token = classic.encrypt("same public error").unwrap();
+    let classic_parts = fields(&classic_token);
+    for index in 1..=3 {
+        let mut tampered = classic_parts.clone();
+        tampered[index] = mutate_b64(&tampered[index]);
+        let error = classic.decrypt(&tampered.join(".")).unwrap_err();
+        assert_eq!(error.to_string(), "Decryption failed.");
+    }
+
+    let fips = FipsCipher::from_master(master());
+    let fips_token = fips.encrypt("same public error").unwrap();
+    let fips_parts = fields(&fips_token);
+    for index in 1..=2 {
+        let mut tampered = fips_parts.clone();
+        tampered[index] = mutate_b64(&tampered[index]);
+        let error = fips.decrypt(&tampered.join(".")).unwrap_err();
+        assert_eq!(error.to_string(), "Decryption failed.");
+    }
+}
+
+#[test]
+fn stream_decrypt_errors_are_uniform_across_header_body_and_tag() {
+    let classic = Ac3Cipher::from_master(master());
+    let classic_blob = classic.encrypt_bytes(b"uniform stream failure", 8).unwrap();
+    for index in [10usize, CLASSIC_HEADER, classic_blob.len() - 1] {
+        let mut tampered = classic_blob.clone();
+        tampered[index] ^= 0x01;
+        let error = classic.decrypt_bytes(&tampered).unwrap_err();
+        assert_eq!(error.to_string(), "Decryption failed.");
+    }
+
+    let fips = FipsCipher::from_master(master());
+    let fips_blob = fips.encrypt_bytes(b"uniform stream failure", 8).unwrap();
+    for index in [26usize, FIPS_HEADER, fips_blob.len() - 1] {
+        let mut tampered = fips_blob.clone();
+        tampered[index] ^= 0x01;
+        let error = fips.decrypt_bytes(&tampered).unwrap_err();
+        assert_eq!(error.to_string(), "Decryption failed.");
+    }
+}
+
+#[test]
+fn secret_debug_representations_are_redacted() {
+    let key = master();
+    let key_hex = hex::encode(key);
+    let classic = Ac3Cipher::from_master(key);
+    let fips = FipsCipher::from_master(key);
+    let siv = SivCipher::from_master(key);
+    let schedule = ac3::core::KeySchedule::new(&key, &[0u8; 16], b"text").unwrap();
+
+    for debug in [
+        format!("{classic:?}"),
+        format!("{fips:?}"),
+        format!("{siv:?}"),
+        format!("{schedule:?}"),
+    ] {
+        assert!(!debug.contains(&key_hex));
+        assert!(debug.contains("[REDACTED]"));
+    }
+}
+
+#[test]
 fn classic_text_rejects_non_canonical_base64() {
     let cipher = Ac3Cipher::from_master(master());
     let token = cipher.encrypt("strict").unwrap();

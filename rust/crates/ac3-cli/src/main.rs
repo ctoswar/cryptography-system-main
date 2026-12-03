@@ -164,7 +164,7 @@ fn run(cli: Cli) -> Result<()> {
                     "created"
                 };
                 if show {
-                    println!("Key (hex): {}", hex::encode(manager.master_key()));
+                    println!("Key (hex): {}", hex::encode(&manager.master_key()[..]));
                 }
                 println!(
                     "Master key: {state} ({MASTER_KEY_ENV} in {})",

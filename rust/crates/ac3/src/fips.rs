@@ -26,9 +26,10 @@ use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 
 use crate::envelope::{decode_fips, encode_text, FIPS_PREFIX};
-use crate::error::{Ac3Error, Result};
+use crate::error::{decryption_failed, Ac3Error, Result};
 use crate::keys::{key_id, KeyManager};
 use crate::util::{ct_eq, derive_stream, hmac_sha256, random_bytes};
+use zeroize::Zeroizing;
 
 /// FIPS text prefix.
 pub const TEXT_PREFIX: &str = FIPS_PREFIX;
@@ -114,21 +115,33 @@ fn gcm_decrypt(key: &[u8], nonce: &[u8], sealed: &[u8], aad: &[u8]) -> Result<Ve
 /// AES-256-GCM cipher with the standard key-management contract.
 #[derive(Clone)]
 pub struct FipsCipher {
-    master: [u8; 32],
+    master: Zeroizing<[u8; 32]>,
     keys: Option<Arc<KeyManager>>,
+}
+
+impl std::fmt::Debug for FipsCipher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FipsCipher")
+            .field("master", &"[REDACTED]")
+            .field("keys", &self.keys.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 impl FipsCipher {
     /// Build from a raw 32-byte master key.
     pub fn from_master(master: [u8; 32]) -> Self {
-        Self { master, keys: None }
+        Self {
+            master: Zeroizing::new(master),
+            keys: None,
+        }
     }
 
     /// Build from an env-backed key manager.
     pub fn from_key_manager(keys: Arc<KeyManager>) -> Self {
         let master = keys.master_key();
         Self {
-            master,
+            master: master.clone(),
             keys: Some(keys),
         }
     }
@@ -140,17 +153,20 @@ impl FipsCipher {
 
     /// Build from a master key and optional shared key manager.
     pub fn with_keys(master: [u8; 32], keys: Option<Arc<KeyManager>>) -> Self {
-        Self { master, keys }
+        Self {
+            master: Zeroizing::new(master),
+            keys,
+        }
     }
 
     /// The active master key used by this cipher.
-    pub fn master_key(&self) -> [u8; 32] {
-        self.master
+    pub fn master_key(&self) -> Zeroizing<[u8; 32]> {
+        self.master.clone()
     }
 
-    fn resolve(&self, key_id_value: &[u8]) -> Result<[u8; 32]> {
-        if ct_eq(&key_id(&self.master), key_id_value) {
-            return Ok(self.master);
+    fn resolve(&self, key_id_value: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+        if ct_eq(&key_id(&self.master[..]), key_id_value) {
+            return Ok(self.master.clone());
         }
         if let Some(keys) = &self.keys {
             if let Some(found) = keys.lookup_by_key_id(key_id_value) {
@@ -163,12 +179,12 @@ impl FipsCipher {
         ))
     }
 
-    fn legacy_candidates(&self) -> Vec<[u8; 32]> {
-        let mut candidates = vec![self.master];
+    fn legacy_candidates(&self) -> Vec<Zeroizing<[u8; 32]>> {
+        let mut candidates = vec![self.master.clone()];
         if let Some(keys) = &self.keys {
             if keys.manages_archive() {
                 for key in keys.all_keys().into_values() {
-                    if key != self.master {
+                    if !ct_eq(&key[..], &self.master[..]) {
                         candidates.push(key);
                     }
                 }
@@ -192,9 +208,9 @@ impl FipsCipher {
             )));
         }
         let nonce = nonce.to_vec();
-        let key = derive_stream(&self.master, &nonce, INFO_TEXT, KEY_BYTES)?;
-        let commit_key = derive_stream(&self.master, &nonce, INFO_COMMIT, KEY_BYTES)?;
-        let kid = key_id(&self.master);
+        let key = derive_stream(&self.master[..], &nonce, INFO_TEXT, KEY_BYTES)?;
+        let commit_key = derive_stream(&self.master[..], &nonce, INFO_COMMIT, KEY_BYTES)?;
+        let kid = key_id(&self.master[..]);
         let output = gcm_encrypt(&key, &nonce, text.as_bytes(), &aad(Some(&kid)))?;
         let mut commit_input = nonce.clone();
         commit_input.extend_from_slice(&output);
@@ -206,6 +222,7 @@ impl FipsCipher {
 
     /// Decrypt an `AC3F.` envelope and decode UTF-8.
     pub fn decrypt(&self, token: &str) -> Result<String> {
+        (|| {
         let (nonce, output, key_id_value) = decode_fips(token)?;
         if output.len() < TAG_SIZE + COMMIT_SIZE {
             return Err(Ac3Error::Envelope(
@@ -222,8 +239,8 @@ impl FipsCipher {
         };
         let mut last_error = None;
         for master in candidates {
-            let key = derive_stream(&master, &nonce, INFO_TEXT, KEY_BYTES)?;
-            let commit_key = derive_stream(&master, &nonce, INFO_COMMIT, KEY_BYTES)?;
+            let key = derive_stream(&master[..], &nonce, INFO_TEXT, KEY_BYTES)?;
+            let commit_key = derive_stream(&master[..], &nonce, INFO_COMMIT, KEY_BYTES)?;
             let plain = match gcm_decrypt(&key, &nonce, sealed, &aad) {
                 Ok(plain) => plain,
                 Err(err) => {
@@ -248,6 +265,8 @@ impl FipsCipher {
                 "Integrity check failed: ciphertext was modified or the key is wrong.".into(),
             )
         }))
+        })()
+        .map_err(decryption_failed)
     }
 
     // -- bytes --------------------------------------------------------------
@@ -304,11 +323,11 @@ impl FipsCipher {
                 "nonce_prefix must be {NONCE_PREFIX_SIZE} bytes."
             )));
         }
-        let kid = key_id(&self.master);
+        let kid = key_id(&self.master[..]);
         let salt = salt.to_vec();
         let nonce_prefix = nonce_prefix.to_vec();
-        let key = derive_stream(&self.master, &salt, INFO_STREAM, KEY_BYTES)?;
-        let commit_key = derive_stream(&self.master, &salt, INFO_COMMIT, KEY_BYTES)?;
+        let key = derive_stream(&self.master[..], &salt, INFO_STREAM, KEY_BYTES)?;
+        let commit_key = derive_stream(&self.master[..], &salt, INFO_COMMIT, KEY_BYTES)?;
 
         let mut header = Vec::with_capacity(HEADER_SIZE);
         header.extend_from_slice(STREAM_MAGIC);
@@ -383,6 +402,11 @@ impl FipsCipher {
 
     /// Decrypt an `AC3F` stream into `dst`. Returns bytes written.
     pub fn decrypt_stream<R: Read, W: Write>(&self, src: &mut R, dst: &mut W) -> Result<usize> {
+        self.decrypt_stream_inner(src, dst)
+            .map_err(decryption_failed)
+    }
+
+    fn decrypt_stream_inner<R: Read, W: Write>(&self, src: &mut R, dst: &mut W) -> Result<usize> {
         let header = read_exact(src, HEADER_SIZE, "header")?;
         if !header.starts_with(STREAM_MAGIC) {
             return Err(Ac3Error::Envelope(
@@ -408,8 +432,8 @@ impl FipsCipher {
         }
 
         let master = self.resolve(&key_id_value)?;
-        let key = derive_stream(&master, &salt, INFO_STREAM, KEY_BYTES)?;
-        let commit_key = derive_stream(&master, &salt, INFO_COMMIT, KEY_BYTES)?;
+        let key = derive_stream(&master[..], &salt, INFO_STREAM, KEY_BYTES)?;
+        let commit_key = derive_stream(&master[..], &salt, INFO_COMMIT, KEY_BYTES)?;
         let mut committer = HmacWriter::new(&commit_key);
         committer.update(&header);
 

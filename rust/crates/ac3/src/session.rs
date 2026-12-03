@@ -16,10 +16,11 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::core::Ac3Cipher;
 use crate::envelope::{decode_session, encode_text, SessionEnvelope, SESSION_PREFIX};
-use crate::error::{Ac3Error, Result};
+use crate::error::{decryption_failed, Ac3Error, Result};
 use crate::hpke;
 use crate::keys::{key_id, KeyManager};
 use crate::util::{ct_eq, derive_stream, hmac_sha256, random_bytes};
+use zeroize::Zeroizing;
 
 const NONCE_SIZE: usize = 16;
 const BIND_SIZE: usize = 16;
@@ -28,16 +29,16 @@ const EXPORT_LABEL: &[u8] = b"ac3x/v5/session-master";
 const BIND_INFO: &[u8] = b"ac3x/v5/session-bind";
 
 fn bind(master: &[u8], enc: &[u8], recipient_pk: &[u8]) -> [u8; BIND_SIZE] {
-    let bind_key = hmac_sha256(master, BIND_INFO);
+    let bind_key = Zeroizing::new(hmac_sha256(master, BIND_INFO));
     let mut data = enc.to_vec();
     data.extend_from_slice(recipient_pk);
-    let digest = hmac_sha256(&bind_key, &data);
+    let digest = hmac_sha256(&bind_key[..], &data);
     let mut out = [0u8; BIND_SIZE];
     out.copy_from_slice(&digest[..BIND_SIZE]);
     out
 }
 
-fn array32(bytes: &[u8]) -> Result<[u8; 32]> {
+fn array32(bytes: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
     if bytes.len() != 32 {
         return Err(Ac3Error::InvalidKey(
             "Session master must be 32 bytes.".into(),
@@ -45,7 +46,7 @@ fn array32(bytes: &[u8]) -> Result<[u8; 32]> {
     }
     let mut out = [0u8; 32];
     out.copy_from_slice(bytes);
-    Ok(out)
+    Ok(Zeroizing::new(out))
 }
 
 /// HPKE-keyed variant of the AC3-X pipeline.
@@ -54,8 +55,17 @@ fn array32(bytes: &[u8]) -> Result<[u8; 32]> {
 /// keypair and resolves rotated keys).
 #[derive(Clone)]
 pub struct SessionCipher {
-    master: [u8; 32],
+    master: Zeroizing<[u8; 32]>,
     keys: Arc<KeyManager>,
+}
+
+impl std::fmt::Debug for SessionCipher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionCipher")
+            .field("master", &"[REDACTED]")
+            .field("keys", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl SessionCipher {
@@ -67,19 +77,22 @@ impl SessionCipher {
                     .into(),
             ));
         }
-        Ok(Self { master, keys })
+        Ok(Self {
+            master: Zeroizing::new(master),
+            keys,
+        })
     }
 
     /// Build from an env-backed key manager's active master key.
     pub fn from_key_manager(keys: Arc<KeyManager>) -> Result<Self> {
         let master = keys.master_key();
-        Self::new(master, keys)
+        Self::new(*master, keys)
     }
 
-    fn resolve(&self, key_id_value: Option<&[u8]>) -> Result<[u8; 32]> {
+    fn resolve(&self, key_id_value: Option<&[u8]>) -> Result<Zeroizing<[u8; 32]>> {
         if let Some(id) = key_id_value {
-            if ct_eq(&key_id(&self.master), id) {
-                return Ok(self.master);
+            if ct_eq(&key_id(&self.master[..]), id) {
+                return Ok(self.master.clone());
             }
             if let Some(found) = self.keys.lookup_by_key_id(id) {
                 return Ok(found);
@@ -100,21 +113,21 @@ impl SessionCipher {
         }
         let (enc, ctx) = hpke::setup_base_s(recipient_pub, INFO_HPKE, None)?;
         let session_master = array32(&ctx.export(EXPORT_LABEL, 32)?)?;
-        let inner = Ac3Cipher::from_master(session_master);
+        let inner = Ac3Cipher::from_master(*session_master);
         let nonce = random_bytes(NONCE_SIZE);
         let (body, tag) = inner.seal(text.as_bytes(), &nonce)?;
 
         let mut mac_field = tag;
-        mac_field.extend_from_slice(&bind(&self.master, &enc, recipient_pub));
+        mac_field.extend_from_slice(&bind(&self.master[..], &enc, recipient_pub));
         Ok(encode_text(
-            &[&enc, &nonce, &body, &mac_field, &key_id(&self.master)],
+            &[&enc, &nonce, &body, &mac_field, &key_id(&self.master[..])],
             SESSION_PREFIX,
         ))
     }
 
     /// Decrypt a session envelope, handling both the v5 and legacy v4 shapes.
     pub fn decrypt(&self, token: &str) -> Result<String> {
-        match decode_session(token)? {
+        (|| match decode_session(token)? {
             SessionEnvelope::V5 {
                 enc,
                 nonce,
@@ -130,7 +143,8 @@ impl SessionCipher {
                 mac,
                 key_id,
             } => self.decrypt_v4(&eph_pk, &salt, &nonce, &body, &mac, key_id.as_deref()),
-        }
+        })()
+        .map_err(decryption_failed)
     }
 
     fn decrypt_v5(
@@ -145,7 +159,7 @@ impl SessionCipher {
         let own_pub = self.keys.x25519_public_key()?;
 
         // Authenticate the handshake BEFORE any decryption work.
-        let expected_bind = bind(&master, enc, &own_pub);
+        let expected_bind = bind(&master[..], enc, &own_pub);
         let provided_bind = &mac_field[32..];
         if !ct_eq(&expected_bind, provided_bind) {
             return Err(Ac3Error::Integrity(
@@ -157,7 +171,7 @@ impl SessionCipher {
         let own_sk = self.keys.x25519_private_key()?;
         let ctx = hpke::setup_base_r(enc, &own_sk, INFO_HPKE)?;
         let session_master = array32(&ctx.export(EXPORT_LABEL, 32)?)?;
-        let inner = Ac3Cipher::from_master(session_master);
+        let inner = Ac3Cipher::from_master(*session_master);
         let plain = inner.open_with_master(nonce, body, &mac_field[..32], &session_master)?;
         String::from_utf8(plain)
             .map_err(|_| Ac3Error::Envelope("Decrypted plaintext is not valid UTF-8.".into()))
@@ -175,7 +189,7 @@ impl SessionCipher {
         let master = self.resolve(key_id_value)?;
         let own_pub = self.keys.x25519_public_key()?;
 
-        let bind_key = derive_stream(&master, salt, b"ac3x/v4/session-bind", 32)?;
+        let bind_key = derive_stream(&master[..], salt, b"ac3x/v4/session-bind", 32)?;
         let mut verifier_input = eph_pk.to_vec();
         verifier_input.extend_from_slice(&own_pub);
         verifier_input.extend_from_slice(salt);
@@ -193,7 +207,7 @@ impl SessionCipher {
                 "Ephemeral X25519 public key must be 32 bytes.".into(),
             ));
         }
-        let secret = StaticSecret::from(own_sk);
+        let secret = StaticSecret::from(*own_sk);
         let eph = PublicKey::from(<[u8; 32]>::try_from(eph_pk).expect("32 bytes"));
         let dh = secret.diffie_hellman(&eph);
         if !dh.was_contributory() {
@@ -202,7 +216,7 @@ impl SessionCipher {
             ));
         }
         let session_master = array32(&derive_stream(dh.as_bytes(), salt, b"ac3x/v4/session", 32)?)?;
-        let inner = Ac3Cipher::from_master(session_master);
+        let inner = Ac3Cipher::from_master(*session_master);
         let plain = inner.open_with_master(nonce, body, &mac_field[..32], &session_master)?;
         String::from_utf8(plain)
             .map_err(|_| Ac3Error::Envelope("Decrypted plaintext is not valid UTF-8.".into()))

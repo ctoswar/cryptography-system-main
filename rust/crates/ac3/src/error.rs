@@ -40,6 +40,11 @@ impl Ac3Error {
     }
 }
 
+pub(crate) fn decryption_failed(error: Ac3Error) -> Ac3Error {
+    log::debug!("Decryption rejected: {error}");
+    Ac3Error::Integrity("Decryption failed.".into())
+}
+
 impl fmt::Display for Ac3Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
