@@ -701,6 +701,86 @@ fn controller_file_roundtrip_and_atomic_failure() {
 }
 
 #[test]
+fn migration_reencrypts_archived_key_to_new_output_and_preserves_source() {
+    let _guard = env_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let env = dir.path().join(".env");
+    let original_controller = CMainController::new(&env).unwrap();
+    let plaintext = dir.path().join("input.bin");
+    let source = dir.path().join("legacy.ac3");
+    let output = dir.path().join("migrated.ac3");
+    let recovered = dir.path().join("recovered.bin");
+    let data: Vec<u8> = (0..4096).map(|i| (i * 13) as u8).collect();
+    fs::write(&plaintext, &data).unwrap();
+    original_controller
+        .encrypt_file(&plaintext, Some(&source), Mode::Classic, Some(97))
+        .unwrap();
+    let original_ciphertext = fs::read(&source).unwrap();
+
+    original_controller.key_manager().unwrap().rotate().unwrap();
+    let rotated_controller = CMainController::new(&env).unwrap();
+    rotated_controller
+        .migrate_file(&source, &output, Mode::Fips, Some(113))
+        .unwrap();
+
+    assert_eq!(fs::read(&source).unwrap(), original_ciphertext);
+    assert!(fs::read(&output).unwrap().starts_with(b"AC3F1\x01"));
+    rotated_controller
+        .decrypt_file(&output, Some(&recovered))
+        .unwrap();
+    assert_eq!(fs::read(recovered).unwrap(), data);
+}
+
+#[test]
+fn failed_migration_preserves_source_and_does_not_publish_or_overwrite_output() {
+    let _guard = env_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let controller = CMainController::new(dir.path().join(".env")).unwrap();
+    let plaintext = dir.path().join("input.bin");
+    let source = dir.path().join("source.ac3");
+    let output = dir.path().join("failed.ac3");
+    let data = b"migration must not damage the source";
+    fs::write(&plaintext, data).unwrap();
+    controller
+        .encrypt_file(&plaintext, Some(&source), Mode::Classic, Some(32))
+        .unwrap();
+    let original_ciphertext = fs::read(&source).unwrap();
+
+    assert!(CMainController::from_raw_master([0x24; 32])
+        .migrate_file(&source, &output, Mode::Fips, Some(32))
+        .is_err());
+    assert_eq!(fs::read(&source).unwrap(), original_ciphertext);
+    assert!(!output.exists());
+
+    assert!(controller
+        .migrate_file(&source, &output, Mode::Fips, Some(0))
+        .is_err());
+    assert_eq!(fs::read(&source).unwrap(), original_ciphertext);
+    assert!(!output.exists());
+
+    fs::write(&output, b"existing output").unwrap();
+    assert!(controller
+        .migrate_file(&source, &output, Mode::Fips, Some(32))
+        .is_err());
+    assert_eq!(fs::read(&source).unwrap(), original_ciphertext);
+    assert_eq!(fs::read(&output).unwrap(), b"existing output");
+
+    let staging: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(".ac3tmp-") || name.starts_with(".ac3mig-")
+        })
+        .collect();
+    assert!(
+        staging.is_empty(),
+        "migration staging files were left behind"
+    );
+}
+
+#[test]
 fn controller_refuses_to_overwrite_a_different_plaintext() {
     let _guard = env_guard();
     let dir = tempfile::tempdir().unwrap();

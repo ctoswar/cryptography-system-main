@@ -7,6 +7,7 @@
 //! ac3 decrypt "AC3X...." [--env PATH]
 //! ac3 encrypt-file input [output] [--mode fips|classic] [--chunk-size N]
 //! ac3 decrypt-file input [output]
+//! ac3 migrate input output [--to-mode fips|classic] [--chunk-size N]
 //! ac3 keygen [--show] [--rotate] [--env PATH]
 //! ```
 //!
@@ -79,6 +80,20 @@ enum Command {
         /// default: <input> minus .ac3
         output: Option<PathBuf>,
         /// Path to the .env holding AC3_MASTER_KEY
+        #[arg(long)]
+        env: Option<PathBuf>,
+    },
+    /// Re-encrypt a stream file to a new output without modifying the source
+    Migrate {
+        input: PathBuf,
+        output: PathBuf,
+        /// Target stream mode
+        #[arg(long, value_parser = ["fips", "classic"], default_value = "fips")]
+        to_mode: String,
+        /// stream chunk size in bytes
+        #[arg(long, default_value_t = ac3::DEFAULT_CHUNK_SIZE)]
+        chunk_size: usize,
+        /// Path to the .env holding active and archived AC3_MASTER_KEY values
         #[arg(long)]
         env: Option<PathBuf>,
     },
@@ -208,6 +223,26 @@ fn run(cli: Cli) -> Result<()> {
             let controller = build_controller(&env)?;
             let out = controller.decrypt_file(&input, output.as_deref())?;
             println!("Decrypted: {} -> {}", input.display(), out.display());
+        }
+        Command::Migrate {
+            input,
+            output,
+            to_mode,
+            chunk_size,
+            env,
+        } => {
+            let controller = build_controller(&env)?;
+            let out = controller.migrate_file(
+                &input,
+                &output,
+                Mode::parse(&to_mode)?,
+                Some(chunk_size),
+            )?;
+            println!(
+                "Migrated ({to_mode}): {} -> {}",
+                input.display(),
+                out.display()
+            );
         }
         Command::Keygen { show, rotate, env } => {
             let env_file = env.unwrap_or_else(default_env_path);

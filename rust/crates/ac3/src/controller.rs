@@ -301,22 +301,7 @@ impl CMainController {
                 src.display()
             )));
         }
-        let magic = {
-            use std::io::Read;
-            let mut probe = [0u8; 6];
-            let mut file = fs::File::open(src)?;
-            let mut filled = 0usize;
-            while filled < 6 {
-                match file.read(&mut probe[filled..]) {
-                    Ok(0) => break,
-                    Ok(n) => filled += n,
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(err) => return Err(err.into()),
-                }
-            }
-            probe
-        };
-        let fips_mode = &magic == b"AC3F1\x01";
+        let fips_mode = is_fips_stream_file(src)?;
 
         if let Some(path) = target {
             let dst = path.as_ref().to_path_buf();
@@ -340,6 +325,61 @@ impl CMainController {
 
         self.decrypt_file_to(src, &dst, fips_mode)?;
         Ok(dst)
+    }
+
+    /// Re-encrypt a classic or FIPS stream file into a new output file.
+    ///
+    /// The source is never modified. The destination must not already exist
+    /// and is published only after the source authenticates and the new
+    /// ciphertext is complete.
+    pub fn migrate_file(
+        &self,
+        source: impl AsRef<Path>,
+        target: impl AsRef<Path>,
+        to_mode: Mode,
+        chunk_size: Option<usize>,
+    ) -> Result<PathBuf> {
+        if !matches!(to_mode, Mode::Classic | Mode::Fips) {
+            return Err(Ac3Error::InvalidArgument(format!(
+                "Mode '{to_mode}' is text-only; file migration supports 'classic' and 'fips'."
+            )));
+        }
+
+        let src = source.as_ref();
+        if !src.is_file() {
+            return Err(Ac3Error::InvalidArgument(format!(
+                "Input file not found: {}",
+                src.display()
+            )));
+        }
+        let dst = target.as_ref();
+        if dst.exists() {
+            return Err(Ac3Error::InvalidArgument(format!(
+                "Refusing to overwrite migration output: {}",
+                dst.display()
+            )));
+        }
+        if let Some(parent) = dst.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+
+        let plaintext =
+            TemporaryFile::new(self.decrypt_file_to_temp(src, is_fips_stream_file(src)?)?);
+        let staging_dir = temp_dir_for(dst);
+        let staged_ciphertext = TemporaryFile::new(unique_temp_path(&staging_dir, ".ac3mig-"));
+        let chunk = chunk_size.unwrap_or(DEFAULT_CHUNK_SIZE);
+        self.encrypt_file(
+            plaintext.path(),
+            Some(staged_ciphertext.path()),
+            to_mode,
+            Some(chunk),
+        )?;
+        plaintext.remove()?;
+
+        fs::hard_link(staged_ciphertext.path(), dst)?;
+        Ok(dst.to_path_buf())
     }
 
     fn decrypt_file_to(&self, src: &Path, dst: &Path, fips_mode: bool) -> Result<()> {
@@ -402,6 +442,62 @@ fn temp_dir_for(path: &Path) -> PathBuf {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
         _ => PathBuf::from("."),
+    }
+}
+
+fn is_fips_stream_file(path: &Path) -> Result<bool> {
+    use std::io::Read;
+
+    let mut probe = [0u8; 6];
+    let mut file = fs::File::open(path)?;
+    let mut filled = 0usize;
+    while filled < probe.len() {
+        match file.read(&mut probe[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(&probe == b"AC3F1\x01")
+}
+
+struct TemporaryFile {
+    path: PathBuf,
+    remove_on_drop: bool,
+}
+
+impl TemporaryFile {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            remove_on_drop: true,
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn remove(mut self) -> Result<()> {
+        fs::remove_file(&self.path)?;
+        self.remove_on_drop = false;
+        Ok(())
+    }
+}
+
+impl Drop for TemporaryFile {
+    fn drop(&mut self) {
+        if self.remove_on_drop {
+            if let Err(error) = fs::remove_file(&self.path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!(
+                        "Could not remove temporary migration file {}: {error}",
+                        self.path.display()
+                    );
+                }
+            }
+        }
     }
 }
 
