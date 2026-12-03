@@ -10,7 +10,7 @@ cargo-fuzz = true
 
 [dependencies]
 ac3 = { path = "../rust/crates/ac3" }
-libfuzzer-sys = "=0.4.10"
+libfuzzer-sys = "=0.4.13"
 tempfile = "=3.10.1"
 
 [[bin]]
