@@ -357,11 +357,57 @@ five-layer pipeline (`AC3X`) remains unchanged as the explicitly-labeled
 custom construction - the thesis identity whose security argument is
 educational, sitting beside a core whose every operation is citable.
 
+## 10. Passphrase text envelope (`AC3P`)
+
+The Rust implementation adds an optional text-only passphrase mode. It is
+separate from the existing key-managed envelopes; no existing prefix or
+envelope layout changes.
+
+```text
+AC3P.<salt16>.<nonce12>.<gcm_ciphertext||gcm_tag||commitment16>
+```
+
+The 16-byte salt is generated randomly for each encryption. Derive a
+32-byte master key with Argon2id v1.3 using the [RFC 9106 §4 second
+recommended profile](https://www.rfc-editor.org/rfc/rfc9106.html#section-4):
+`m = 65,536 KiB`, `t = 3`, `p = 4`, output length 32 bytes. Reject an empty
+passphrase. Derive separate 32-byte AES-GCM and commitment keys from
+that master key with HKDF-SHA256 and the domain labels
+`ac3x/passphrase/v1/key` and `ac3x/passphrase/v1/commit`.
+
+AES-256-GCM uses a fresh 12-byte nonce and AAD `b"AC3P" || salt`. The
+16-byte commitment is
+`HMAC-SHA256(commit_key, salt || nonce || gcm_ciphertext_and_tag)[:16]`;
+decryption checks this commitment before GCM decryption. Malformed tokens,
+wrong passphrases, and authentication failures return the same public error.
+This mode is text-only. The Rust CLI reads the passphrase from a file supplied
+with `--passphrase-file`, removing one trailing LF or CRLF; the file contents
+are secret and must be protected. Argon2id raises the cost of offline guesses,
+but cannot compensate for a weak passphrase.
+
+**AC3P implementation vector** (Argon2id v1.3):
+
+```text
+passphrase: AC3-X passphrase vector
+plaintext:  AC3-X passphrase vector
+salt:       000102030405060708090a0b0c0d0e0f
+nonce:      000102030405060708090a0b
+token:      AC3P.AAECAwQFBgcICQoLDA0ODw.AAECAwQFBgcICQoL.TR7LURrhW3SYugdtJ7p96Nzi9b_82OoKl0mf-PEtxAd7UMAbLjJG6P0GEDUbrQl0eeRYYyF6dg
+```
+
+The underlying Argon2id implementation is separately checked against the
+published [RFC 9106 §5.3 test vector](https://www.rfc-editor.org/rfc/rfc9106.html#section-5.3).
+This is implementation conformance, not an independent security audit of the
+AC3P envelope or the project.
+
 ## Reference implementations
 
-Two independent, byte-compatible implementations exist:
+The shared formats have two byte-compatible implementations:
 
-- **Rust (stable)** - the primary implementation (`rust/`) using RustCrypto and Axum. It emits and accepts every format defined here; a black-box harness verifies Python/Rust interoperability in both directions for all modes and file streams.
-- **Python 3.11+** - the deprecated reference implementation (`legacy/python/ac3/`, `legacy/python/cli.py`, `legacy/python/app.py`). It generated the conformance vectors in this specification.
+- **Rust (stable)** - the primary implementation (`rust/`) using RustCrypto and Axum. It emits and accepts every format defined here; the black-box harness verifies Python/Rust interoperability for the formats implemented by both.
+- **Python 3.11+** - the deprecated reference implementation (`legacy/python/ac3/`, `legacy/python/cli.py`, `legacy/python/app.py`). It generated the legacy conformance vectors; it does not implement the Rust-only AC3P passphrase format.
 
-The formats, domain labels, key schedule, envelopes, and stream framing above are normative and identical across both implementations. `RUST-REWRITE.md` documents the implementation mapping and the small runtime-only deviations (none affect bytes on the wire).
+The existing shared formats, domain labels, key schedules, envelopes, and
+stream framing are byte-compatible across both implementations. AC3P currently
+has no Python equivalent. `RUST-REWRITE.md` documents the implementation
+mapping and the small runtime-only deviations (none affect the shared formats).

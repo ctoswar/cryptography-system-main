@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Cross-language interoperability check: Python reference vs Rust rewrite.
 
-This script proves the two implementations are wire-compatible in both
-directions for every text mode and both file-stream modes.
+This script checks wire compatibility for the text and file modes implemented
+by both versions. The Rust-only AC3P passphrase format is not covered.
 
 Usage (from the repository root, after ``cargo build``)::
 

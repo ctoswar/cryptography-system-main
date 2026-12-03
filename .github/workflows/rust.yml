@@ -72,8 +72,8 @@ jobs:
         run: |
           set -euo pipefail
           for target in \
-            parse_classic parse_siv parse_session parse_fips \
-            stream_classic stream_fips decrypt_text decrypt_session
+            parse_classic parse_siv parse_session parse_fips parse_passphrase \
+            stream_classic stream_fips decrypt_text decrypt_session decrypt_passphrase
           do
             cargo fuzz run "$target" --fuzz-dir fuzz -- -max_total_time=3
           done

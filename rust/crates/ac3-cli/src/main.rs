@@ -1,7 +1,9 @@
 //! AC3-X command-line interface.
 //!
 //! ```text
-//! ac3 encrypt "message" [--mode classic|siv|session] [--env PATH]
+//! ac3 encrypt "message" [--mode classic|siv|session|passphrase] [--env PATH]
+//! ac3 encrypt "message" --mode passphrase --passphrase-file PATH
+//! ac3 decrypt "AC3P...." --passphrase-file PATH
 //! ac3 decrypt "AC3X...." [--env PATH]
 //! ac3 encrypt-file input [output] [--mode fips|classic] [--chunk-size N]
 //! ac3 decrypt-file input [output]
@@ -11,12 +13,13 @@
 //! Reading `-` as the input makes encrypt/decrypt pipe-friendly.
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
+use zeroize::Zeroizing;
 
 use ac3::keys::{default_env_path, MASTER_KEY_ENV};
-use ac3::{CMainController, KeyManager, Mode, Result};
+use ac3::{Ac3Error, CMainController, KeyManager, Mode, PassphraseCipher, Result};
 
 #[derive(Parser)]
 #[command(
@@ -34,12 +37,15 @@ enum Command {
     Encrypt {
         /// Plaintext, or '-' to read stdin
         message: String,
-        /// classic = AC3X five-layer (default); siv = nonce-misuse-resistant; session = X25519 recipient-keyed
-        #[arg(long, value_parser = ["classic", "siv", "session"], default_value = "classic")]
+        /// classic = AC3X; siv = nonce-misuse-resistant; session = X25519 recipient-keyed; passphrase = Argon2id + AES-GCM
+        #[arg(long, value_parser = ["classic", "siv", "session", "passphrase"], default_value = "classic")]
         mode: String,
         /// Path to the .env holding AC3_MASTER_KEY (default: project .env)
         #[arg(long)]
         env: Option<PathBuf>,
+        /// File containing the passphrase (required for --mode passphrase)
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
     },
     /// Decrypt a ciphertext (auto-detects the mode)
     Decrypt {
@@ -48,6 +54,9 @@ enum Command {
         /// Path to the .env holding AC3_MASTER_KEY
         #[arg(long)]
         env: Option<PathBuf>,
+        /// File containing the passphrase (required for AC3P ciphertext)
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
     },
     /// Encrypt a file
     EncryptFile {
@@ -104,16 +113,76 @@ fn read_input(value: &str) -> Result<String> {
     }
 }
 
+fn read_passphrase_file(path: Option<&Path>) -> Result<Zeroizing<Vec<u8>>> {
+    let path = path.ok_or_else(|| {
+        Ac3Error::InvalidArgument("Passphrase mode requires --passphrase-file.".into())
+    })?;
+    let mut passphrase = Zeroizing::new(std::fs::read(path)?);
+    if passphrase.last() == Some(&b'\n') {
+        passphrase.pop();
+        if passphrase.last() == Some(&b'\r') {
+            passphrase.pop();
+        }
+    }
+    if passphrase.is_empty() {
+        return Err(Ac3Error::InvalidArgument(
+            "Passphrase file must contain a non-empty passphrase.".into(),
+        ));
+    }
+    Ok(passphrase)
+}
+
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Encrypt { message, mode, env } => {
-            let controller = build_controller(&env)?;
-            let token = controller.encrypt(&read_input(&message)?, Mode::parse(&mode)?)?;
-            println!("{token}");
+        Command::Encrypt {
+            message,
+            mode,
+            env,
+            passphrase_file,
+        } => {
+            let plaintext = read_input(&message)?;
+            if mode == "passphrase" {
+                if env.is_some() {
+                    return Err(Ac3Error::InvalidArgument(
+                        "--env does not apply to passphrase mode.".into(),
+                    ));
+                }
+                let passphrase = read_passphrase_file(passphrase_file.as_deref())?;
+                println!("{}", PassphraseCipher::encrypt(&passphrase, &plaintext)?);
+            } else {
+                if passphrase_file.is_some() {
+                    return Err(Ac3Error::InvalidArgument(
+                        "--passphrase-file is only valid with --mode passphrase.".into(),
+                    ));
+                }
+                let controller = build_controller(&env)?;
+                let token = controller.encrypt(&plaintext, Mode::parse(&mode)?)?;
+                println!("{token}");
+            }
         }
-        Command::Decrypt { message, env } => {
-            let controller = build_controller(&env)?;
-            println!("{}", controller.decrypt(&read_input(&message)?)?);
+        Command::Decrypt {
+            message,
+            env,
+            passphrase_file,
+        } => {
+            let token = read_input(&message)?;
+            if token.starts_with(ac3::PASSPHRASE_PREFIX) {
+                if env.is_some() {
+                    return Err(Ac3Error::InvalidArgument(
+                        "--env does not apply to passphrase ciphertext.".into(),
+                    ));
+                }
+                let passphrase = read_passphrase_file(passphrase_file.as_deref())?;
+                println!("{}", PassphraseCipher::decrypt(&passphrase, &token)?);
+            } else {
+                if passphrase_file.is_some() {
+                    return Err(Ac3Error::InvalidArgument(
+                        "--passphrase-file is only valid for AC3P ciphertext.".into(),
+                    ));
+                }
+                let controller = build_controller(&env)?;
+                println!("{}", controller.decrypt(&token)?);
+            }
         }
         Command::EncryptFile {
             input,

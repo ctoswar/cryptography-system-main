@@ -86,7 +86,12 @@ fn read_exact(src: &mut impl Read, size: usize, what: &str) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn gcm_encrypt(key: &[u8], nonce: &[u8], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn gcm_encrypt(
+    key: &[u8],
+    nonce: &[u8],
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>> {
     let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|_| Ac3Error::InvalidKey("Invalid AES-256-GCM key length.".into()))?;
     cipher
@@ -100,7 +105,7 @@ fn gcm_encrypt(key: &[u8], nonce: &[u8], plaintext: &[u8], aad: &[u8]) -> Result
         .map_err(|_| Ac3Error::Integrity("AES-GCM encryption failed.".into()))
 }
 
-fn gcm_decrypt(key: &[u8], nonce: &[u8], sealed: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn gcm_decrypt(key: &[u8], nonce: &[u8], sealed: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
     let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|_| Ac3Error::InvalidKey("Invalid AES-256-GCM key length.".into()))?;
     cipher

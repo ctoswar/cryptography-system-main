@@ -38,6 +38,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "parse_passphrase"
+path = "fuzz_targets/parse_passphrase.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "stream_classic"
 path = "fuzz_targets/stream_classic.rs"
 test = false
@@ -52,6 +58,12 @@ doc = false
 [[bin]]
 name = "decrypt_text"
 path = "fuzz_targets/decrypt_text.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "decrypt_passphrase"
+path = "fuzz_targets/decrypt_passphrase.rs"
 test = false
 doc = false
 

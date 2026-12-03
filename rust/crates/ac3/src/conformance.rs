@@ -10,6 +10,7 @@ use std::io::Cursor;
 use crate::core::Ac3Cipher;
 use crate::fips::FipsCipher;
 use crate::keys::{key_id, KeyManager};
+use crate::passphrase::PassphraseCipher;
 use crate::session::SessionCipher;
 use crate::siv::SivCipher;
 
@@ -117,6 +118,21 @@ fn fips_text_vector_matches_python() {
         "AC3F.AAECAwQFBgcICQoL.LWlp5r8_hReyEKWYfhP_ZoHPAYij-6mj_4-7oIVoCKJkclJVaRjI7Rb9saPxHjRBlQ.ZRxANw"
     );
     assert_eq!(cipher.decrypt(&token).unwrap(), "AC3-X FIPS vector");
+}
+
+#[test]
+fn passphrase_text_vector_matches() {
+    let token = PassphraseCipher::encrypt_with_material(
+        b"AC3-X passphrase vector",
+        "AC3-X passphrase vector",
+        &(0u8..16).collect::<Vec<_>>().try_into().unwrap(),
+        &(0u8..12).collect::<Vec<_>>().try_into().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        token,
+        "AC3P.AAECAwQFBgcICQoLDA0ODw.AAECAwQFBgcICQoL.TR7LURrhW3SYugdtJ7p96Nzi9b_82OoKl0mf-PEtxAd7UMAbLjJG6P0GEDUbrQl0eeRYYyF6dg"
+    );
 }
 
 #[test]
