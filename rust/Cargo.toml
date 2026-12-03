@@ -19,7 +19,7 @@ bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 cmac = "0.7"
 criterion = "=0.5.1"
-ctr = "0.9"
+ctr = "0.10"
 hex = "0.4"
 hmac = "0.12"
 log = "0.4"
