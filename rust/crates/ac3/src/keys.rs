@@ -198,7 +198,8 @@ impl KeyManager {
         if let Some(stored) = read_env_value(&self.env_path, X25519_SK_ENV) {
             return validate_master_key(&stored);
         }
-        let secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let generated = Zeroizing::new(random_array::<32>());
+        let secret = StaticSecret::from(*generated);
         let raw = Zeroizing::new(secret.to_bytes());
         let raw_hex = Zeroizing::new(hex::encode(raw.as_slice()));
         write_env_value(&self.env_path, X25519_SK_ENV, &raw_hex)?;

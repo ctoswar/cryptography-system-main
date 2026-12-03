@@ -75,7 +75,7 @@ aes_variant!(aes192, Aes192);
 aes_variant!(aes256, Aes256);
 
 fn split_fns(key: &[u8]) -> Result<(CmacFn, CtrFn)> {
-    if key.len() % 2 != 0 {
+    if !key.len().is_multiple_of(2) {
         return Err(Ac3Error::InvalidKey(
             "AES-SIV requires an even-length key split into equal halves.".into(),
         ));

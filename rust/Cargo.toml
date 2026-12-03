@@ -7,7 +7,7 @@ version = "5.0.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/ctoswar/cryptography-system"
-rust-version = "1.75"
+rust-version = "1.88"
 
 [workspace.dependencies]
 ac3 = { path = "crates/ac3" }
@@ -28,11 +28,10 @@ serde_json = "1"
 sha2 = "0.10"
 subtle = "2"
 tempfile = "3"
-thiserror = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors", "limit", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-x25519-dalek = { version = "2", features = ["static_secrets", "getrandom"] }
+x25519-dalek = { version = "=3.0.0", features = ["static_secrets"] }
 zeroize = { version = "1", features = ["derive"] }
