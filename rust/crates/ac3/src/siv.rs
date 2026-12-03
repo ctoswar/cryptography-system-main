@@ -22,9 +22,10 @@ use aes::{Aes128, Aes192, Aes256};
 use cmac::{Cmac, Mac};
 
 use crate::envelope::{decode_siv, encode_text, SIV_PREFIX};
-use crate::error::{Ac3Error, Result};
+use crate::error::{decryption_failed, Ac3Error, Result};
 use crate::keys::{key_id, KeyManager};
 use crate::util::{ct_eq, derive_stream, random_bytes};
+use zeroize::Zeroizing;
 
 const NONCE_SIZE: usize = 12;
 const SIV_KEY_BYTES: usize = 64;
@@ -74,7 +75,7 @@ aes_variant!(aes192, Aes192);
 aes_variant!(aes256, Aes256);
 
 fn split_fns(key: &[u8]) -> Result<(CmacFn, CtrFn)> {
-    if key.len() % 2 != 0 {
+    if !key.len().is_multiple_of(2) {
         return Err(Ac3Error::InvalidKey(
             "AES-SIV requires an even-length key split into equal halves.".into(),
         ));
@@ -154,9 +155,7 @@ pub fn siv_encrypt(key: &[u8], ads: &[&[u8]], plaintext: &[u8]) -> Result<Vec<u8
 pub fn siv_decrypt(key: &[u8], ads: &[&[u8]], output: &[u8]) -> Result<Vec<u8>> {
     let (cmac, ctr) = split_fns(key)?;
     if output.len() < SIV_TAG_SIZE {
-        return Err(Ac3Error::Envelope(
-            "SIV output is truncated (missing synthetic IV).".into(),
-        ));
+        return Err(Ac3Error::Integrity("Decryption failed.".into()));
     }
     let half = key.len() / 2;
     let (mac_key, ctr_key) = key.split_at(half);
@@ -175,21 +174,33 @@ pub fn siv_decrypt(key: &[u8], ads: &[&[u8]], output: &[u8]) -> Result<Vec<u8>> 
 /// Nonce-misuse-resistant text cipher.
 #[derive(Clone)]
 pub struct SivCipher {
-    master: [u8; 32],
+    master: Zeroizing<[u8; 32]>,
     keys: Option<Arc<KeyManager>>,
+}
+
+impl std::fmt::Debug for SivCipher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SivCipher")
+            .field("master", &"[REDACTED]")
+            .field("keys", &self.keys.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 impl SivCipher {
     /// Build from a raw 32-byte master key.
     pub fn from_master(master: [u8; 32]) -> Self {
-        Self { master, keys: None }
+        Self {
+            master: Zeroizing::new(master),
+            keys: None,
+        }
     }
 
     /// Build from an env-backed key manager.
     pub fn from_key_manager(keys: Arc<KeyManager>) -> Self {
         let master = keys.master_key();
         Self {
-            master,
+            master: master.clone(),
             keys: Some(keys),
         }
     }
@@ -201,26 +212,29 @@ impl SivCipher {
 
     /// Build from a master key and optional shared key manager.
     pub fn with_keys(master: [u8; 32], keys: Option<Arc<KeyManager>>) -> Self {
-        Self { master, keys }
+        Self {
+            master: Zeroizing::new(master),
+            keys,
+        }
     }
 
     /// The active master key used by this cipher.
-    pub fn master_key(&self) -> [u8; 32] {
-        self.master
+    pub fn master_key(&self) -> Zeroizing<[u8; 32]> {
+        self.master.clone()
     }
 
-    fn siv_key(&self, nonce: &[u8], master: &[u8; 32]) -> Result<Vec<u8>> {
+    fn siv_key(&self, nonce: &[u8], master: &[u8; 32]) -> Result<Zeroizing<Vec<u8>>> {
         derive_stream(master, nonce, INFO, SIV_KEY_BYTES)
     }
 
-    fn resolve(&self, key_id_value: Option<&[u8]>) -> Result<Vec<[u8; 32]>> {
+    fn resolve(&self, key_id_value: Option<&[u8]>) -> Result<Vec<Zeroizing<[u8; 32]>>> {
         match key_id_value {
             None => {
-                let mut candidates = vec![self.master];
+                let mut candidates = vec![self.master.clone()];
                 if let Some(keys) = &self.keys {
                     if keys.manages_archive() {
                         for key in keys.all_keys().into_values() {
-                            if key != self.master {
+                            if !ct_eq(&key[..], &self.master[..]) {
                                 candidates.push(key);
                             }
                         }
@@ -229,8 +243,8 @@ impl SivCipher {
                 Ok(candidates)
             }
             Some(id) => {
-                if ct_eq(&key_id(&self.master), id) {
-                    return Ok(vec![self.master]);
+                if ct_eq(&key_id(&self.master[..]), id) {
+                    return Ok(vec![self.master.clone()]);
                 }
                 if let Some(keys) = &self.keys {
                     if let Some(found) = keys.lookup_by_key_id(id) {
@@ -261,33 +275,36 @@ impl SivCipher {
         let key = self.siv_key(&nonce, &self.master)?;
         let output = siv_encrypt(&key, &[INFO, &nonce], text.as_bytes())?;
         Ok(encode_text(
-            &[&nonce, &output, &key_id(&self.master)],
+            &[&nonce, &output, &key_id(&self.master[..])],
             SIV_PREFIX,
         ))
     }
 
     /// Decrypt an `AC3S.` envelope and decode UTF-8.
     pub fn decrypt(&self, token: &str) -> Result<String> {
-        let (nonce, output, key_id_value) = decode_siv(token)?;
-        let ads: [&[u8]; 2] = [INFO, &nonce];
-        let mut last_error = None;
-        for master in self.resolve(key_id_value.as_deref())? {
-            let key = self.siv_key(&nonce, &master)?;
-            match siv_decrypt(&key, &ads, &output) {
-                Ok(plain) => {
-                    return String::from_utf8(plain).map_err(|_| {
-                        Ac3Error::Envelope("Decrypted plaintext is not valid UTF-8.".into())
-                    })
+        (|| {
+            let (nonce, output, key_id_value) = decode_siv(token)?;
+            let ads: [&[u8]; 2] = [INFO, &nonce];
+            let mut last_error = None;
+            for master in self.resolve(key_id_value.as_deref())? {
+                let key = self.siv_key(&nonce, &master)?;
+                match siv_decrypt(&key, &ads, &output) {
+                    Ok(plain) => {
+                        return String::from_utf8(plain).map_err(|_| {
+                            Ac3Error::Envelope("Decrypted plaintext is not valid UTF-8.".into())
+                        })
+                    }
+                    Err(err) if err.is_integrity() => last_error = Some(err),
+                    Err(err) => return Err(err),
                 }
-                Err(err) if err.is_integrity() => last_error = Some(err),
-                Err(err) => return Err(err),
             }
-        }
-        Err(last_error.unwrap_or_else(|| {
-            Ac3Error::Integrity(
-                "Integrity check failed: ciphertext was modified or the key is wrong.".into(),
-            )
-        }))
+            Err(last_error.unwrap_or_else(|| {
+                Ac3Error::Integrity(
+                    "Integrity check failed: ciphertext was modified or the key is wrong.".into(),
+                )
+            }))
+        })()
+        .map_err(decryption_failed)
     }
 }
 

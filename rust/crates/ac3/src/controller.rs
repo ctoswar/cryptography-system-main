@@ -16,12 +16,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::core::{Ac3Cipher, DEFAULT_CHUNK_SIZE};
-use crate::error::{Ac3Error, Result};
+use crate::error::{decryption_failed, Ac3Error, Result};
 use crate::fips::FipsCipher;
 use crate::keys::KeyManager;
 use crate::session::SessionCipher;
 use crate::siv::SivCipher;
 use crate::util::random_bytes;
+use zeroize::Zeroizing;
 
 /// Suffix appended to encrypted files by default.
 pub const ENCRYPTED_SUFFIX: &str = ".ac3";
@@ -72,11 +73,20 @@ impl std::fmt::Display for Mode {
 
 /// Facade used by the CLI, the HTTP server, and tests.
 pub struct CMainController {
-    master: [u8; 32],
+    master: Zeroizing<[u8; 32]>,
     keys: Option<Arc<KeyManager>>,
     classic: Ac3Cipher,
     siv: SivCipher,
     fips: FipsCipher,
+}
+
+impl std::fmt::Debug for CMainController {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CMainController")
+            .field("master", &"[REDACTED]")
+            .field("keys", &self.keys.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 impl CMainController {
@@ -97,10 +107,10 @@ impl CMainController {
     pub fn from_key_manager(keys: Arc<KeyManager>) -> Self {
         let master = keys.master_key();
         Self {
-            master,
-            classic: Ac3Cipher::with_keys(master, Some(keys.clone())),
-            siv: SivCipher::with_keys(master, Some(keys.clone())),
-            fips: FipsCipher::with_keys(master, Some(keys.clone())),
+            master: master.clone(),
+            classic: Ac3Cipher::with_keys(*master, Some(keys.clone())),
+            siv: SivCipher::with_keys(*master, Some(keys.clone())),
+            fips: FipsCipher::with_keys(*master, Some(keys.clone())),
             keys: Some(keys),
         }
     }
@@ -108,7 +118,7 @@ impl CMainController {
     /// Build from a raw 32-byte master key (no archive, no session mode).
     pub fn from_raw_master(master: [u8; 32]) -> Self {
         Self {
-            master,
+            master: Zeroizing::new(master),
             classic: Ac3Cipher::from_master(master),
             siv: SivCipher::from_master(master),
             fips: FipsCipher::from_master(master),
@@ -117,8 +127,8 @@ impl CMainController {
     }
 
     /// The active master key.
-    pub fn master_key(&self) -> [u8; 32] {
-        self.master
+    pub fn master_key(&self) -> Zeroizing<[u8; 32]> {
+        self.master.clone()
     }
 
     /// The key manager, when this controller is archive-aware.
@@ -128,7 +138,7 @@ impl CMainController {
 
     fn session_cipher(&self) -> Result<SessionCipher> {
         match &self.keys {
-            Some(keys) => SessionCipher::new(self.master, keys.clone()),
+            Some(keys) => SessionCipher::new(*self.master, keys.clone()),
             None => Err(Ac3Error::InvalidKey(
                 "session mode requires an env-backed key store (X25519).".into(),
             )),
@@ -162,15 +172,18 @@ impl CMainController {
 
     /// Auto-detecting decrypt: the envelope prefix selects the mode.
     pub fn decrypt(&self, token: &str) -> Result<String> {
-        if token.starts_with("AC3S.") {
-            self.siv.decrypt(token)
-        } else if token.starts_with("AC3E.") {
-            self.session_cipher()?.decrypt(token)
-        } else if token.starts_with("AC3F.") {
-            self.fips.decrypt(token)
-        } else {
-            self.classic.decrypt(token)
-        }
+        (|| {
+            if token.starts_with("AC3S.") {
+                self.siv.decrypt(token)
+            } else if token.starts_with("AC3E.") {
+                self.session_cipher()?.decrypt(token)
+            } else if token.starts_with("AC3F.") {
+                self.fips.decrypt(token)
+            } else {
+                self.classic.decrypt(token)
+            }
+        })()
+        .map_err(decryption_failed)
     }
 
     // -- bytes --------------------------------------------------------------
@@ -199,6 +212,7 @@ impl CMainController {
         } else {
             self.classic.decrypt_bytes(blob)
         }
+        .map_err(decryption_failed)
     }
 
     // -- files --------------------------------------------------------------
@@ -287,22 +301,7 @@ impl CMainController {
                 src.display()
             )));
         }
-        let magic = {
-            use std::io::Read;
-            let mut probe = [0u8; 6];
-            let mut file = fs::File::open(src)?;
-            let mut filled = 0usize;
-            while filled < 6 {
-                match file.read(&mut probe[filled..]) {
-                    Ok(0) => break,
-                    Ok(n) => filled += n,
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(err) => return Err(err.into()),
-                }
-            }
-            probe
-        };
-        let fips_mode = &magic == b"AC3F1\x01";
+        let fips_mode = is_fips_stream_file(src)?;
 
         if let Some(path) = target {
             let dst = path.as_ref().to_path_buf();
@@ -326,6 +325,61 @@ impl CMainController {
 
         self.decrypt_file_to(src, &dst, fips_mode)?;
         Ok(dst)
+    }
+
+    /// Re-encrypt a classic or FIPS stream file into a new output file.
+    ///
+    /// The source is never modified. The destination must not already exist
+    /// and is published only after the source authenticates and the new
+    /// ciphertext is complete.
+    pub fn migrate_file(
+        &self,
+        source: impl AsRef<Path>,
+        target: impl AsRef<Path>,
+        to_mode: Mode,
+        chunk_size: Option<usize>,
+    ) -> Result<PathBuf> {
+        if !matches!(to_mode, Mode::Classic | Mode::Fips) {
+            return Err(Ac3Error::InvalidArgument(format!(
+                "Mode '{to_mode}' is text-only; file migration supports 'classic' and 'fips'."
+            )));
+        }
+
+        let src = source.as_ref();
+        if !src.is_file() {
+            return Err(Ac3Error::InvalidArgument(format!(
+                "Input file not found: {}",
+                src.display()
+            )));
+        }
+        let dst = target.as_ref();
+        if dst.exists() {
+            return Err(Ac3Error::InvalidArgument(format!(
+                "Refusing to overwrite migration output: {}",
+                dst.display()
+            )));
+        }
+        if let Some(parent) = dst.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+
+        let plaintext =
+            TemporaryFile::new(self.decrypt_file_to_temp(src, is_fips_stream_file(src)?)?);
+        let staging_dir = temp_dir_for(dst);
+        let staged_ciphertext = TemporaryFile::new(unique_temp_path(&staging_dir, ".ac3mig-"));
+        let chunk = chunk_size.unwrap_or(DEFAULT_CHUNK_SIZE);
+        self.encrypt_file(
+            plaintext.path(),
+            Some(staged_ciphertext.path()),
+            to_mode,
+            Some(chunk),
+        )?;
+        plaintext.remove()?;
+
+        fs::hard_link(staged_ciphertext.path(), dst)?;
+        Ok(dst.to_path_buf())
     }
 
     fn decrypt_file_to(&self, src: &Path, dst: &Path, fips_mode: bool) -> Result<()> {
@@ -388,6 +442,62 @@ fn temp_dir_for(path: &Path) -> PathBuf {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
         _ => PathBuf::from("."),
+    }
+}
+
+fn is_fips_stream_file(path: &Path) -> Result<bool> {
+    use std::io::Read;
+
+    let mut probe = [0u8; 6];
+    let mut file = fs::File::open(path)?;
+    let mut filled = 0usize;
+    while filled < probe.len() {
+        match file.read(&mut probe[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(&probe == b"AC3F1\x01")
+}
+
+struct TemporaryFile {
+    path: PathBuf,
+    remove_on_drop: bool,
+}
+
+impl TemporaryFile {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            remove_on_drop: true,
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn remove(mut self) -> Result<()> {
+        fs::remove_file(&self.path)?;
+        self.remove_on_drop = false;
+        Ok(())
+    }
+}
+
+impl Drop for TemporaryFile {
+    fn drop(&mut self) {
+        if self.remove_on_drop {
+            if let Err(error) = fs::remove_file(&self.path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!(
+                        "Could not remove temporary migration file {}: {error}",
+                        self.path.display()
+                    );
+                }
+            }
+        }
     }
 }
 

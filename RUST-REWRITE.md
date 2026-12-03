@@ -1,9 +1,9 @@
 # Rust Rewrite — Change Log, Architecture, and Parity Guide
 
-**Status:** complete, byte-compatible rewrite. The Python implementation remains
-in place as the reference; the Rust workspace lives in [`rust/`](rust/) and
-reproduces every envelope, stream, key-derivation, key-management, CLI, and HTTP
-behaviour described in [`SPEC.md`](SPEC.md).
+**Status:** complete Rust rewrite for shared formats, with Rust-only `AC3P`
+passphrase support and file migration. The Python implementation remains in
+place as the reference; the Rust workspace lives in [`rust/`](rust/) and
+implements the formats documented in [`SPEC.md`](SPEC.md).
 
 This document records **what changed, what did not, why, and how to verify it**.
 
@@ -15,12 +15,12 @@ This document records **what changed, what did not, why, and how to verify it**.
 |---|---|
 | What was rebuilt? | The entire AC3-X system: library, CLI, HTTP API, and web UI. |
 | Where does it live? | `rust/` (Cargo workspace with `ac3`, `ac3-cli`, `ac3-server`); Python reference under `legacy/python/`. |
-| Is it wire-compatible? | Yes. Rust decrypts Python ciphertext and Python decrypts Rust ciphertext for every mode and file stream. Byte-exact vectors are asserted in tests. |
+| Is it wire-compatible? | Shared formats are checked in both directions. Rust-only `AC3P` passphrase envelopes have no Python equivalent. Byte-exact vectors are asserted in tests. |
 | Did the Python code change? | No source changes. It was moved to `legacy/python/` and marked deprecated; docs, CI, and `.gitignore` were updated. |
-| Are the formats unchanged? | Yes: `AC3X`, `AC3S`, `AC3E`, `AC3F`, `AC3X3`, `AC3X4`, `AC3F1`, HKDF labels, key IDs, and `.env` layout. |
+| Are existing formats unchanged? | Yes. `AC3P` is an additive Rust-only format; existing shared prefixes, layouts, HKDF labels, key IDs, and `.env` layout remain unchanged. |
 | What is the default server mode? | `fips` (`AC3F`, AES-256-GCM + commitment), exactly like the Flask app. |
 | What is the default CLI mode? | `classic` for text, `fips` for files, exactly like the Python CLI. |
-| How many tests? | 55 Rust tests (29 library, 21 adversarial integration, 5 server) plus the 211 Python reference tests. |
+| How many tests? | 70 Rust workspace tests (33 unit, 4 property, 26 security, 2 Wycheproof, 5 server) plus 211 Python legacy/reference tests. |
 
 The rewrite intentionally keeps the thesis-derived five-layer construction as
 the `classic` mode. It does **not** claim that the layered scheme adds provable
@@ -81,7 +81,7 @@ rust/
       src/
         lib.rs                   public surface + re-exports
         error.rs                 Ac3Error hierarchy
-        util.rs                  HMAC/HKDF/derive_stream/base64/constant-time
+        util.rs                  HMAC/HKDF/derive_stream/base64/byte comparison helper
         envelope.rs              strict base64url envelope codecs
         keys.rs                  .env key manager, rotation, X25519
         core.rs                  classic pipeline + AC3X3/AC3X4 streams
@@ -208,7 +208,9 @@ trailer      : commit16
 ```
 
 The commitment input covers the header, every frame header/payload, and the
-final flag. This preserves the v5.1 key-committing property.
+final flag. The implementation verifies the commitment before accepting
+decrypted output; this is not an independent analysis of key-commitment
+properties.
 
 ### 5.5 SIV (`AC3S`)
 
@@ -268,7 +270,8 @@ Python. On POSIX the Rust writer sets mode `0600`; Windows relies on ACLs.
 
 ## 6. CLI parity
 
-Commands and defaults match `legacy/python/cli.py`:
+Shared commands and defaults match `legacy/python/cli.py`; Rust additionally
+supports a passphrase text mode and file-stream migration:
 
 ```bash
 ac3 encrypt "message"                    # classic (AC3X), default
@@ -282,13 +285,13 @@ ac3 decrypt-file video.mp4.ac3           # -> video.mp4
 ac3 keygen                               # create .env key if missing
 ac3 keygen --show                        # print the key (sensitive)
 ac3 keygen --rotate                      # archive old key, generate a new one
+ac3 migrate old.ac3 new.ac3 --to-mode fips
+ac3 migrate old.ac3 new.ac3 --to-mode fips
 ```
 
-`--env PATH`, `--mode`, and `--chunk-size` are supported on the same
-subcommands as Python. The text-mode choices are intentionally
-`classic | siv | session` and the file-mode choices `fips | classic`, exactly
-like the reference CLI. FIPS text is available through the library, controller,
-HTTP API, and web UI.
+`--env PATH`, `--mode`, and `--chunk-size` are supported. Rust CLI text modes
+are `classic`, `siv`, `session`, and `passphrase`; file streams support
+`classic` and `fips`. The library and HTTP API also route `fips` text.
 
 ---
 
@@ -409,9 +412,9 @@ comparisons should be measured locally rather than assumed.
 
 ### 8.12 Test count and naming
 
-The Rust suite is 55 tests versus 211 Python tests. Every Python test *category*
-has a Rust counterpart, but Python's parametrized cases expand to more test
-functions. See §10 for the mapping.
+The Rust suite contains 70 workspace tests; the Python reference suite contains
+211 tests. These totals count different test cases and are not a coverage
+comparison. See §10 for the Rust test mapping.
 
 ---
 
@@ -419,7 +422,7 @@ functions. See §10 for the mapping.
 
 ### Prerequisites
 
-- Stable Rust (`rustc`/`cargo`). The workspace declares `rust-version = "1.75"`;
+- Stable Rust (`rustc`/`cargo`). The workspace declares `rust-version = "1.88"`;
   it is developed and verified with current stable.
 - Python 3.11+ only for the optional interop/conformance generators.
 
@@ -550,7 +553,7 @@ python rust/conformance/gen_python_vectors.py > rust/conformance/python-vectors.
 
 ### 10.3 Adversarial coverage
 
-`crates/ac3/tests/security.rs` contains 21 tests covering:
+`crates/ac3/tests/security.rs` contains 26 tests covering:
 
 - Classic text: body/nonce/tag/key-ID tampering, wrong key, empty input,
   non-UTF-8 plaintext, non-canonical base64, legacy/garbage envelopes.
@@ -565,13 +568,15 @@ python rust/conformance/gen_python_vectors.py > rust/conformance/python-vectors.
 - SIV: field tampering, truncated output, wrong key.
 - Session: field tampering, unknown key ID, wrong recipient, cross-deployment
   rejection, env-backed requirement.
+- Passphrase: RFC 9106 Argon2id primitive vector, wrong-passphrase rejection,
+  and envelope tampering.
 - Rotation: classic/SIV/FIPS/session text and FIPS streams survive rotation;
   new envelopes use the new key ID; unknown versions are rejected.
 - Key management: persistence, preservation of unrelated `.env` entries,
   invalid hex/length rejection, raw-manager rotation refusal.
 - Controller: default targets, `.ac3` suffix, no-clobber, idempotent decrypt,
   failed-decrypt atomicity (no target, no staging files), missing inputs,
-  text-only mode rejection, zero chunk size.
+  text-only mode rejection, zero chunk size, and file migration failure cleanup.
 
 ### 10.4 Black-box cross-language check
 
@@ -604,7 +609,8 @@ hashes; it is independent of the embedded test vectors.
 - **Strict envelope parsing**: exact field counts, canonical base64url, no
   non-standard alphabet or padding, legacy prefixes rejected with actionable
   errors.
-- **Constant-time comparisons** for tags, binds, and key IDs (`subtle`).
+- Tag, bind, and key-ID byte comparisons use the shared `subtle` equality
+  helper.
 - **Handshake-before-decrypt** for session v5.
 - **Atomic file commits**: output is staged in a sibling temp file and renamed
   only after the whole stream authenticates. A failed decrypt leaves no partial
@@ -617,9 +623,8 @@ hashes; it is independent of the embedded test vectors.
 - **RustCrypto backends** are widely used but, like any dependency, should be
   tracked for advisories (`cargo audit`).
 
-The honest limitations in §14 still apply. The rewrite does not make the thesis
-layers more secure; it makes the implementation easier to audit, deploy, and
-fuzz.
+The honest limitations in §14 still apply. The rewrite does not add
+cryptographic strength to the thesis layers.
 
 ---
 
@@ -638,10 +643,11 @@ ac3 keygen --show     # only if you must export the key
 ac3 keygen --rotate
 ```
 
-The old key moves to `AC3_MASTER_KEY_V{n}`. Every envelope carries a 4-byte key
-ID, and decryption resolves active-then-archive keys, so old ciphertext and
-session envelopes remain decryptable. Back up the whole `.env`, not just the
-active key, or rotated data becomes unrecoverable.
+The old key moves to `AC3_MASTER_KEY_V{n}`. Key-managed formats use a 4-byte
+key ID, and decryption resolves active-then-archive keys, so data encrypted
+under archived keys can still be read. Passphrase envelopes are separate.
+Back up the whole `.env`, not just the active key, or rotated data becomes
+unrecoverable.
 
 ### Session mode
 
@@ -661,13 +667,14 @@ master key (for bind authentication) and the static X25519 private key.
 
 ## 13. Performance and memory
 
-- File encryption/decryption streams in constant memory in both
-  implementations: chunks are read, transformed, written, and committed
-  incrementally.
+- File encryption/decryption uses streaming APIs that read, transform, write,
+  and commit chunks incrementally.
 - The Rust server buffers one upload up to the 64 MB cap; the CLI has no such
   limit and streams files of any size.
-- No throughput numbers are claimed here. Measure on the target hardware with
-  the `legacy/python/evaluation/` scripts (Python) or a Rust benchmark harness if needed.
+- Python reference measurements are in
+  [`docs/evaluation.md`](docs/evaluation.md); Rust measurements are in
+  [`docs/results/rust-benchmarks.md`](docs/results/rust-benchmarks.md). Results
+  are host-specific.
 
 ---
 
@@ -677,8 +684,9 @@ Unchanged from [`SECURITY.md`](SECURITY.md):
 
 - AC3-X is an **educational/portfolio** system and has not been independently
   audited.
-- The Caesar/transposition layers add no provable strength; the security case
-  rests on AES-256-CTR/GCM, HMAC-SHA256, HKDF-SHA256, SIV, and HPKE.
+- The Caesar/transposition layers add no provable strength. Standard
+  primitives are used, but the complete constructions have not been
+  independently audited.
 - Classic-mode nonce reuse is catastrophic; use SIV when nonce uniqueness
   cannot be guaranteed.
 - There is no forward secrecy. A compromised `.env` reveals all data encrypted
@@ -701,7 +709,8 @@ Unchanged from [`SECURITY.md`](SECURITY.md):
 - Windows explicit-overwrite rename has a small non-atomic window (§8.4).
 - The rate limiter is per-process, not distributed.
 - No TLS in the server binary; use a reverse proxy.
-- No claim of OS-level zeroization for discarded secrets.
+- Secret buffers use `zeroize` wrappers; this is not an OS-level erasure
+  guarantee.
 - Dependency advisories should be monitored with `cargo audit`.
 
 ---
@@ -760,7 +769,7 @@ python -m pytest legacy/python/tests/ -q     # 211 passed
 cd rust
 cargo fmt --all -- --check                  # clean
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace                      # 55 passed
+cargo test --workspace                      # 70 passed
 
 # Cross-language black-box parity
 cargo build -p ac3-cli

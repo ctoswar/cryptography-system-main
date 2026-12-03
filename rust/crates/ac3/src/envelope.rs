@@ -8,6 +8,7 @@
 //! session   AC3E.<enc>.<nonce>.<body>.<mac>[.<keyid>]          (v5 / HPKE)
 //!           AC3E.<eph_pk>.<salt>.<nonce>.<body>.<mac>[.<keyid>] (v4 legacy)
 //! fips      AC3F.<nonce12>.<ct+tag+commit>[.<keyid>]
+//! passphrase AC3P.<salt16>.<nonce12>.<ct+tag+commit>
 //! ```
 //!
 //! Binary data (files) uses the chunked stream formats in [`crate::core`] and
@@ -25,6 +26,8 @@ pub const SIV_PREFIX: &str = "AC3S.";
 pub const SESSION_PREFIX: &str = "AC3E.";
 /// FIPS text prefix.
 pub const FIPS_PREFIX: &str = "AC3F.";
+/// Passphrase-derived text prefix.
+pub const PASSPHRASE_PREFIX: &str = "AC3P.";
 
 /// Classic nonce size.
 pub const NONCE_SIZE: usize = 16;
@@ -77,6 +80,8 @@ fn split_decoded(token: &str, prefix: &str, what: &str) -> Result<Vec<Vec<u8>>> 
 pub type ClassicParts = (Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>);
 /// `(nonce, output, optional key ID)` for an `AC3S`/`AC3F` envelope.
 pub type OutputParts = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+/// `(salt, nonce, ciphertext + GCM tag + commitment)` for an `AC3P` envelope.
+pub type PassphraseParts = (Vec<u8>, Vec<u8>, Vec<u8>);
 
 /// Parse `AC3X.<nonce>.<body>.<tag>[.<keyid>]`.
 ///
@@ -323,6 +328,35 @@ pub fn decode_fips(token: &str) -> Result<OutputParts> {
         None
     };
     Ok((nonce, output, key_id))
+}
+
+/// Parse `AC3P.<salt16>.<nonce12>.<ciphertext+tag+commitment>`.
+pub fn decode_passphrase(token: &str) -> Result<PassphraseParts> {
+    let decoded = split_decoded(token, PASSPHRASE_PREFIX, "Passphrase field")?;
+    if decoded.len() != 3 {
+        return Err(Ac3Error::Envelope(format!(
+            "Ciphertext must have the form {PASSPHRASE_PREFIX}salt.nonce.output."
+        )));
+    }
+    let salt = decoded[0].clone();
+    let nonce = decoded[1].clone();
+    let output = decoded[2].clone();
+    if salt.len() != 16 {
+        return Err(Ac3Error::Envelope(
+            "Passphrase salt must be 16 bytes.".into(),
+        ));
+    }
+    if nonce.len() != 12 {
+        return Err(Ac3Error::Envelope(
+            "Passphrase nonce must be 12 bytes.".into(),
+        ));
+    }
+    if output.len() < 32 {
+        return Err(Ac3Error::Envelope(
+            "Passphrase output is truncated (missing GCM tag or commitment).".into(),
+        ));
+    }
+    Ok((salt, nonce, output))
 }
 
 #[cfg(test)]

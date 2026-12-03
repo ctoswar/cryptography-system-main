@@ -1,0 +1,79 @@
+name: Rust
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Rust checks (${{ matrix.toolchain }})
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [stable, "1.88.0"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: clippy, rustfmt
+      - name: Check formatting
+        working-directory: rust
+        run: cargo fmt --all -- --check
+      - name: Run Clippy
+        working-directory: rust
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run tests
+        working-directory: rust
+        run: cargo test --workspace --locked
+
+  supply-chain:
+    name: Supply-chain checks
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Check Rust advisories
+        working-directory: rust
+        run: cargo audit
+      - name: Check fuzz dependency advisories
+        working-directory: fuzz
+        run: cargo audit
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --locked
+      - name: Check licenses and advisories
+        run: cargo deny --manifest-path rust/Cargo.toml --config deny.toml --workspace --locked check licenses advisories
+      - name: Check fuzz licenses and advisories
+        run: cargo deny --manifest-path fuzz/Cargo.toml --config deny.toml --workspace --locked check licenses advisories
+
+  fuzz-smoke:
+    name: Fuzz smoke tests
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Run each fuzz target briefly
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in \
+            parse_classic parse_siv parse_session parse_fips parse_passphrase \
+            stream_classic stream_fips decrypt_text decrypt_session decrypt_passphrase
+          do
+            cargo fuzz run "$target" --fuzz-dir fuzz -- -max_total_time=3
+          done

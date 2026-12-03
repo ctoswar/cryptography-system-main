@@ -2,7 +2,7 @@
 
 ## What this project is
 
-AC3-X (v3) is an **educational / portfolio** encryption system: the thesis-era
+AC3-X (v5.0.0) is an **educational / portfolio** encryption system: the thesis-era
 five-layer pipeline (framing → byte Caesar → XOR → transposition → XOR + HMAC)
 with its XOR keystream engine replaced by **AES-256-CTR** (NIST SP 800-38A) and
 integrity provided by **HMAC-SHA256** (FIPS 198-1) in encrypt-then-MAC order.
@@ -23,9 +23,9 @@ The Rust implementation is the supported one; the original Python
 implementation is retained as a deprecated reference for conformance.
 
 - **Rust (stable)** (`rust/`) — the primary implementation of the library, CLI,
-  HTTP API, and web UI using RustCrypto and Axum. It produces and consumes
-  identical envelopes and streams; cross-language interoperability is tested in
-  both directions.
+  HTTP API, and web UI using RustCrypto and Axum. Shared formats are checked
+  for cross-language interoperability; the Rust-only `AC3P` passphrase format
+  has no Python equivalent.
 - **Python 3.11+** (`legacy/python/ac3/`, `legacy/python/cli.py`,
   `legacy/python/app.py`) — deprecated reference implementation, kept so the
   conformance vectors and interop harness remain reproducible.
@@ -39,10 +39,8 @@ example, tracing to stdout instead of a rotating log file).
 
 | Version | Supported |
 |---------|-----------|
-| 3.x (AC3-X) | ✅ all fixes land here |
-| 2.x (`AC3v2.` / `AC3V2`) | ❌ removed — clean break; legacy envelopes are rejected with a re-encrypt error |
-| interim AES envelopes (`AC3A.` / `AC3AES`) | ❌ removed |
-| 1.x | ❌ removed — v1 had known design flaws (see README) |
+| 5.0.0 (AC3-X) | ✅ current Rust workspace |
+| older formats | Historical formats are documented in `SPEC.md`; support depends on the specific format |
 
 ## Reporting a vulnerability
 
@@ -73,30 +71,31 @@ These are documented on purpose and are not considered vulnerabilities:
 - **No forward secrecy** — and this is a *design decision*, not an oversight:
   true FS requires destroying past key material, which conflicts with the
   project's founding principle of permanent decryptability. v4's **session
-  mode** (`AC3E.`) delivers key separation (compromise requires both the
-  master key and the static X25519 private key) and public-key encryption,
+  mode** (`AC3E.`) provides key separation (decrypting a recorded envelope
+  requires both the master key and the static X25519 private key) and
+  public-key encryption,
   but an attacker holding both long-term secrets and a recorded envelope can
-  still recompute its session key. A symmetric-ratchet mode (strict FS,
-  deliberately non-permanent decryptability) is documented as future work.
+  still recompute its session key. A symmetric-ratchet mode is not implemented.
 - No authenticated key exchange between distinct parties; session-mode
   handshake authentication presumes the shared master of the symmetric
-  deployment. Cross-party signatures (Ed25519) are future work.
-- Neither CPython nor the Rust implementation claims OS-level zeroization of
-  discarded secrets (ephemeral session keys); memory may persist until reused.
+  deployment. Cross-party signatures (Ed25519) are not implemented.
+- Rust uses `zeroize` wrappers for secret-bearing buffers. This is not a claim
+  that every copy, register, swap page, or operating-system buffer is erased.
 - Streaming decrypt produces plaintext chunks before the final stream tag
   verifies (inherent to streaming MACs). Both the Python reference and the Rust
   controller stage output and commit it atomically only after the tag verifies.
 
-## Mode summary (v4)
+## Mode summary (v5.0.0)
 
 | Mode | Envelope | Standard | Answers |
 |---|---|---|---|
 | classic | `AC3X.[n.b.t.[keyid]]` | AES-256-CTR + HMAC-SHA256 + HKDF | the thesis identity; rotation-safe |
 | siv | `AC3S.[n12.output.[keyid]]` | RFC 5297 AES-SIV-CMAC-512 | nonce-misuse resistance |
 | session | `AC3E.[enc.n.body.mac.[keyid]]` | RFC 9180 HPKE (X25519/HKDF-SHA256) + the classic core | key separation; public-key encryption |
-| fips | `AC3F.[n12.output.[keyid]]` | FIPS 197 + SP 800-38D + SP 800-56C (+ FIPS 198-1 commitment tag) | production claims; key-committing via the v5.1 commitment tag |
+| fips | `AC3F.[n12.output.[keyid]]` | AES-256-GCM with project-defined key derivation and HMAC commitment | default for Rust file encryption |
+| passphrase | `AC3P.[salt16.nonce12.output]` | Argon2id + AES-256-GCM | Rust-only text mode; no `.env` key ID |
 
-## What the stream format defends against
+## Stream behaviors covered by tests
 
 The running HMAC covers the header (including the nonce) and every frame
 (flag, length, payload), so all of the following fail authentication and are

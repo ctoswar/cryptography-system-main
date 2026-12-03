@@ -24,9 +24,10 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 use crate::envelope::{decode_classic, encode_text, TEXT_PREFIX as ENVELOPE_TEXT_PREFIX};
-use crate::error::{Ac3Error, Result};
+use crate::error::{decryption_failed, Ac3Error, Result};
 use crate::keys::{key_id, KeyManager};
 use crate::util::{ct_eq, hkdf_expand, hkdf_extract, random_bytes, read_exact};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// AC3-X version constant.
 pub const VERSION: u32 = 4;
@@ -45,8 +46,8 @@ pub const DEFAULT_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 /// Maximum stream chunk size (64 MiB).
 pub const MAX_CHUNK_SIZE: usize = 64 * 1024 * 1024;
 
-const FRAME_VERSION: u8 = 3;
-const LENGTH_SIZE: usize = 4;
+pub(crate) const FRAME_VERSION: u8 = 3;
+pub(crate) const LENGTH_SIZE: usize = 4;
 const COLUMNS: usize = 8;
 const MAC_SIZE: usize = 32;
 const NONCE_SIZE: usize = 16;
@@ -61,7 +62,7 @@ type Aes256Ctr = ctr::Ctr128BE<Aes256>;
 /// `domain` separates the text and stream protocols: `b"text"` and
 /// `b"stream"` derive from disjoint label namespaces, so key material is
 /// never shared across protocols even if a nonce were reused between them.
-#[derive(Clone)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct KeySchedule {
     prk: [u8; 32],
     base: Vec<u8>,
@@ -77,6 +78,14 @@ pub struct KeySchedule {
     pub mac_key: [u8; 32],
 }
 
+impl std::fmt::Debug for KeySchedule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeySchedule")
+            .field("secrets", &"[REDACTED]")
+            .finish()
+    }
+}
+
 impl KeySchedule {
     /// Derive the schedule from `(master, nonce, domain)`.
     pub fn new(master: &[u8], nonce: &[u8], domain: &[u8]) -> Result<Self> {
@@ -86,13 +95,21 @@ impl KeySchedule {
         base.extend_from_slice(domain);
         base.push(b'/');
 
-        let shift_byte = hkdf_expand(&prk, &label(&base, b"l2-shift"), 1)?[0];
+        let shift_byte = hkdf_expand(&prk[..], &label(&base, b"l2-shift"), 1)?[0];
         let shift = (shift_byte % 255) + 1;
-        let k3 = array32(&hkdf_expand(&prk, &label(&base, b"l3-ctr-key"), 32)?);
-        let k5 = array32(&hkdf_expand(&prk, &label(&base, b"l5-ctr-key"), 32)?);
-        let mac_key = array32(&hkdf_expand(&prk, &label(&base, b"mac"), 32)?);
+        let k3 = Zeroizing::new(array32(&hkdf_expand(
+            &prk[..],
+            &label(&base, b"l3-ctr-key"),
+            32,
+        )?));
+        let k5 = Zeroizing::new(array32(&hkdf_expand(
+            &prk[..],
+            &label(&base, b"l5-ctr-key"),
+            32,
+        )?));
+        let mac_key = Zeroizing::new(array32(&hkdf_expand(&prk[..], &label(&base, b"mac"), 32)?));
 
-        let rnd = hkdf_expand(&prk, &label(&base, b"l4-columns"), COLUMNS)?;
+        let rnd = hkdf_expand(&prk[..], &label(&base, b"l4-columns"), COLUMNS)?;
         let mut columns = [0usize, 1, 2, 3, 4, 5, 6, 7];
         for i in (1..COLUMNS).rev() {
             let j = (rnd[COLUMNS - 1 - i] as usize) % (i + 1);
@@ -100,13 +117,13 @@ impl KeySchedule {
         }
 
         Ok(Self {
-            prk,
+            prk: *prk,
             base,
             shift,
-            k3,
-            k5,
+            k3: *k3,
+            k5: *k5,
             columns,
-            mac_key,
+            mac_key: *mac_key,
         })
     }
 
@@ -175,13 +192,8 @@ fn untranspose(data: &[u8], order: &[usize; COLUMNS]) -> Vec<u8> {
         return data.to_vec();
     }
     let n = data.len();
-    let lengths: [usize; COLUMNS] = std::array::from_fn(|j| {
-        if n > j {
-            (n - j).div_ceil(COLUMNS)
-        } else {
-            0
-        }
-    });
+    let lengths: [usize; COLUMNS] =
+        std::array::from_fn(|j| if n > j { (n - j).div_ceil(COLUMNS) } else { 0 });
     let mut columns: [Vec<u8>; COLUMNS] = std::array::from_fn(|_| Vec::new());
     let mut pos = 0usize;
     for &idx in order {
@@ -203,21 +215,33 @@ fn untranspose(data: &[u8], order: &[usize; COLUMNS]) -> Vec<u8> {
 /// master key (no archive).  Cloning is cheap: the key manager is shared.
 #[derive(Clone)]
 pub struct Ac3Cipher {
-    master: [u8; 32],
+    master: Zeroizing<[u8; 32]>,
     keys: Option<Arc<KeyManager>>,
+}
+
+impl std::fmt::Debug for Ac3Cipher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ac3Cipher")
+            .field("master", &"[REDACTED]")
+            .field("keys", &self.keys.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 impl Ac3Cipher {
     /// Build from a raw 32-byte master key.
     pub fn from_master(master: [u8; 32]) -> Self {
-        Self { master, keys: None }
+        Self {
+            master: Zeroizing::new(master),
+            keys: None,
+        }
     }
 
     /// Build from an env-backed key manager.
     pub fn from_key_manager(keys: Arc<KeyManager>) -> Self {
         let master = keys.master_key();
         Self {
-            master,
+            master: master.clone(),
             keys: Some(keys),
         }
     }
@@ -229,12 +253,15 @@ impl Ac3Cipher {
 
     /// Build from a key manager or raw master, sharing the manager if present.
     pub fn with_keys(master: [u8; 32], keys: Option<Arc<KeyManager>>) -> Self {
-        Self { master, keys }
+        Self {
+            master: Zeroizing::new(master),
+            keys,
+        }
     }
 
     /// The active master key used by this cipher instance.
-    pub fn master_key(&self) -> [u8; 32] {
-        self.master
+    pub fn master_key(&self) -> Zeroizing<[u8; 32]> {
+        self.master.clone()
     }
 
     /// The key manager, when this cipher is archive-aware.
@@ -242,9 +269,9 @@ impl Ac3Cipher {
         self.keys.clone()
     }
 
-    fn resolve_master(&self, key_id_value: &[u8]) -> Result<[u8; 32]> {
-        if ct_eq(&key_id(&self.master), key_id_value) {
-            return Ok(self.master);
+    fn resolve_master(&self, key_id_value: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+        if ct_eq(&key_id(&self.master[..]), key_id_value) {
+            return Ok(self.master.clone());
         }
         if let Some(keys) = &self.keys {
             if let Some(found) = keys.lookup_by_key_id(key_id_value) {
@@ -257,12 +284,12 @@ impl Ac3Cipher {
         ))
     }
 
-    fn legacy_candidates(&self) -> Vec<[u8; 32]> {
-        let mut candidates = vec![self.master];
+    fn legacy_candidates(&self) -> Vec<Zeroizing<[u8; 32]>> {
+        let mut candidates = vec![self.master.clone()];
         if let Some(keys) = &self.keys {
             if keys.manages_archive() {
                 for key in keys.all_keys().into_values() {
-                    if key != self.master {
+                    if !ct_eq(&key[..], &self.master[..]) {
                         candidates.push(key);
                     }
                 }
@@ -278,17 +305,20 @@ impl Ac3Cipher {
         let nonce = random_bytes(NONCE_SIZE);
         let (body, tag) = self.seal(text.as_bytes(), &nonce)?;
         Ok(encode_text(
-            &[&nonce, &body, &tag, &key_id(&self.master)],
+            &[&nonce, &body, &tag, &key_id(&self.master[..])],
             TEXT_PREFIX,
         ))
     }
 
     /// Decrypt an `AC3X.` envelope and decode UTF-8.
     pub fn decrypt(&self, token: &str) -> Result<String> {
-        let (nonce, body, tag, key_id_value) = decode_classic(token)?;
-        let plain = self.decrypt_core(&nonce, &body, &tag, key_id_value.as_deref())?;
-        String::from_utf8(plain)
-            .map_err(|_| Ac3Error::Envelope("Decrypted plaintext is not valid UTF-8.".into()))
+        (|| {
+            let (nonce, body, tag, key_id_value) = decode_classic(token)?;
+            let plain = self.decrypt_core(&nonce, &body, &tag, key_id_value.as_deref())?;
+            String::from_utf8(plain)
+                .map_err(|_| Ac3Error::Envelope("Decrypted plaintext is not valid UTF-8.".into()))
+        })()
+        .map_err(decryption_failed)
     }
 
     fn decrypt_core(
@@ -360,8 +390,8 @@ impl Ac3Cipher {
             }
             None => random_bytes(NONCE_SIZE),
         };
-        let ks = KeySchedule::new(&self.master, &nonce, b"stream")?;
-        let kid = key_id(&self.master);
+        let ks = KeySchedule::new(&self.master[..], &nonce, b"stream")?;
+        let kid = key_id(&self.master[..]);
         let mut header = Vec::with_capacity(HEADER_SIZE);
         header.extend_from_slice(STREAM_MAGIC_V4);
         header.extend_from_slice(&kid);
@@ -429,6 +459,11 @@ impl Ac3Cipher {
 
     /// Decrypt a chunked stream into `dst`. Returns bytes written.
     pub fn decrypt_stream<R: Read, W: Write>(&self, src: &mut R, dst: &mut W) -> Result<usize> {
+        self.decrypt_stream_inner(src, dst)
+            .map_err(decryption_failed)
+    }
+
+    fn decrypt_stream_inner<R: Read, W: Write>(&self, src: &mut R, dst: &mut W) -> Result<usize> {
         let magic = read_exact(src, STREAM_MAGIC_V4.len(), "magic")?;
         let (header_prefix, candidates) = if magic.as_slice() == STREAM_MAGIC_V4 {
             let key_id_field = read_exact(src, KEY_ID_SIZE, "key ID")?;
@@ -647,7 +682,7 @@ impl Ac3Cipher {
                 u32::MAX
             )));
         }
-        let ks = KeySchedule::new(&self.master, nonce, b"text")?;
+        let ks = KeySchedule::new(&self.master[..], nonce, b"text")?;
         let mut framed = Vec::with_capacity(1 + LENGTH_SIZE + data.len());
         framed.push(FRAME_VERSION);
         framed.extend_from_slice(&(data.len() as u32).to_be_bytes());

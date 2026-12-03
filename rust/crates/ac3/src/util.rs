@@ -1,5 +1,5 @@
-//! Small shared primitives: base64url, HMAC/HKDF, randomness, constant-time
-//! comparison, and strict I/O helpers.
+//! Small shared primitives: base64url, HMAC/HKDF, randomness, byte equality,
+//! and strict I/O helpers.
 
 use std::io::Read;
 
@@ -10,6 +10,7 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{Ac3Error, Result};
 
@@ -23,8 +24,8 @@ pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 }
 
 /// RFC 5869 HKDF-Extract with SHA-256: `PRK = HMAC(salt, IKM)`.
-pub(crate) fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
-    hmac_sha256(salt, ikm)
+pub(crate) fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(hmac_sha256(salt, ikm))
 }
 
 /// RFC 5869 HKDF-Expand with SHA-256.
@@ -32,15 +33,15 @@ pub(crate) fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
 /// The Python reference implements this by hand; we do the same so the
 /// output is byte-identical (the `hkdf` crate would also match, but keeping
 /// the loop explicit makes the wire-compatibility review easier).
-pub(crate) fn hkdf_expand(prk: &[u8], info: &[u8], length: usize) -> Result<Vec<u8>> {
+pub(crate) fn hkdf_expand(prk: &[u8], info: &[u8], length: usize) -> Result<Zeroizing<Vec<u8>>> {
     let max = 255 * 32;
     if length > max {
         return Err(Ac3Error::InvalidArgument(format!(
             "derivation length {length} exceeds HKDF-Expand limit {max}"
         )));
     }
-    let mut out = Vec::with_capacity(length);
-    let mut prev: Vec<u8> = Vec::new();
+    let mut out = Zeroizing::new(Vec::with_capacity(length));
+    let mut prev = Zeroizing::new(Vec::<u8>::new());
     let mut counter: u8 = 1;
     while out.len() < length {
         let mut mac =
@@ -48,9 +49,10 @@ pub(crate) fn hkdf_expand(prk: &[u8], info: &[u8], length: usize) -> Result<Vec<
         mac.update(&prev);
         mac.update(info);
         mac.update(&[counter]);
-        let block = mac.finalize().into_bytes();
-        prev = block.to_vec();
-        out.extend_from_slice(&block);
+        let block: Zeroizing<[u8; 32]> = Zeroizing::new(mac.finalize().into_bytes().into());
+        prev.zeroize();
+        prev.extend_from_slice(&*block);
+        out.extend_from_slice(&block[..]);
         if out.len() >= length {
             break;
         }
@@ -73,12 +75,12 @@ pub(crate) fn derive_stream(
     nonce: &[u8],
     info: &[u8],
     length: usize,
-) -> Result<Vec<u8>> {
+) -> Result<Zeroizing<Vec<u8>>> {
     if length == 0 {
-        return Ok(Vec::new());
+        return Ok(Zeroizing::new(Vec::new()));
     }
     let prk = hkdf_extract(nonce, master);
-    let mut out = Vec::with_capacity(length);
+    let mut out = Zeroizing::new(Vec::with_capacity(length));
     let mut chunk: u32 = 0;
     while out.len() < length {
         let remaining = length - out.len();
@@ -87,7 +89,7 @@ pub(crate) fn derive_stream(
         block_info.push(b'/');
         block_info.extend_from_slice(&chunk.to_be_bytes());
         let take = remaining.min(255 * 32);
-        out.extend_from_slice(&hkdf_expand(&prk, &block_info, take)?);
+        out.extend_from_slice(&hkdf_expand(&prk[..], &block_info, take)?);
         chunk = chunk.checked_add(1).ok_or_else(|| {
             Ac3Error::InvalidArgument("derivation length is unreasonably large".into())
         })?;
@@ -150,7 +152,7 @@ pub(crate) fn b64d(text: &str, what: &str) -> Result<Vec<u8>> {
     Ok(raw)
 }
 
-/// Constant-time byte equality.
+/// Byte equality using `subtle::ConstantTimeEq`.
 pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -178,10 +180,10 @@ mod tests {
         let info = hex::decode("f0f1f2f3f4f5f6f7f8f9").unwrap();
         let prk = hkdf_extract(&salt, &ikm);
         assert_eq!(
-            hex::encode(prk),
+            hex::encode(prk.as_slice()),
             "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
         );
-        let okm = hkdf_expand(&prk, &info, 42).unwrap();
+        let okm = hkdf_expand(&prk[..], &info, 42).unwrap();
         assert_eq!(
             hex::encode(okm),
             "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"

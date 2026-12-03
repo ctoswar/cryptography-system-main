@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroizing;
 
 use crate::error::{Ac3Error, Result};
 use crate::util::{hmac_sha256, random_array};
@@ -68,7 +69,7 @@ pub struct RotateSummary {
 /// Loads the master key from the environment/`.env`, creating it on first use.
 pub struct KeyManager {
     env_path: PathBuf,
-    master_key: Mutex<[u8; MASTER_KEY_BYTES]>,
+    master_key: Mutex<Zeroizing<[u8; MASTER_KEY_BYTES]>>,
     raw_source: bool,
 }
 
@@ -93,7 +94,7 @@ impl KeyManager {
     pub fn from_raw_master(master: [u8; MASTER_KEY_BYTES]) -> Self {
         Self {
             env_path: PathBuf::new(),
-            master_key: Mutex::new(master),
+            master_key: Mutex::new(Zeroizing::new(master)),
             raw_source: true,
         }
     }
@@ -101,12 +102,15 @@ impl KeyManager {
     /// Build a manager from a raw hex master key (no archive).
     pub fn from_raw_hex(hex_key: &str) -> Result<Self> {
         let master = validate_master_key(hex_key)?;
-        Ok(Self::from_raw_master(master))
+        Ok(Self::from_raw_master(*master))
     }
 
     /// The active master key.
-    pub fn master_key(&self) -> [u8; MASTER_KEY_BYTES] {
-        *self.master_key.lock().expect("master key mutex poisoned")
+    pub fn master_key(&self) -> Zeroizing<[u8; MASTER_KEY_BYTES]> {
+        self.master_key
+            .lock()
+            .expect("master key mutex poisoned")
+            .clone()
     }
 
     /// The `.env` path backing this manager.
@@ -120,15 +124,16 @@ impl KeyManager {
     }
 
     /// Active key + every archived key, keyed by their 4-byte IDs.
-    pub fn all_keys(&self) -> HashMap<[u8; KEY_ID_BYTES], [u8; MASTER_KEY_BYTES]> {
+    pub fn all_keys(&self) -> HashMap<[u8; KEY_ID_BYTES], Zeroizing<[u8; MASTER_KEY_BYTES]>> {
         let active = self.master_key();
         let mut keys = HashMap::new();
-        keys.insert(key_id(&active), active);
+        keys.insert(key_id(&active[..]), active.clone());
         if self.manages_archive() {
             for (name, value) in read_env_values(&self.env_path) {
                 if name.starts_with(ARCHIVE_PREFIX) {
-                    if let Ok(archived) = validate_master_key(&value) {
-                        keys.entry(key_id(&archived)).or_insert(archived);
+                    if let Ok(archived) = validate_master_key(value.as_str()) {
+                        keys.entry(key_id(&archived[..]))
+                            .or_insert_with(|| archived.clone());
                     }
                 }
             }
@@ -137,13 +142,13 @@ impl KeyManager {
     }
 
     /// Resolve a 4-byte envelope key ID to key bytes, or `None`.
-    pub fn lookup_by_key_id(&self, wanted: &[u8]) -> Option<[u8; MASTER_KEY_BYTES]> {
+    pub fn lookup_by_key_id(&self, wanted: &[u8]) -> Option<Zeroizing<[u8; MASTER_KEY_BYTES]>> {
         if wanted.len() != KEY_ID_BYTES {
             return None;
         }
         let mut id = [0u8; KEY_ID_BYTES];
         id.copy_from_slice(wanted);
-        self.all_keys().get(&id).copied()
+        self.all_keys().get(&id).cloned()
     }
 
     /// Retire the active key into the archive and generate a fresh one.
@@ -158,7 +163,7 @@ impl KeyManager {
             ));
         }
         let old_key = self.master_key();
-        let old_id = key_id(&old_key);
+        let old_id = key_id(&old_key[..]);
         let existing = read_env_values(&self.env_path);
         let mut versions: Vec<u32> = existing
             .iter()
@@ -168,21 +173,22 @@ impl KeyManager {
         versions.sort_unstable();
         let next_version = versions.last().copied().unwrap_or(0) + 1;
         let archive_name = format!("{ARCHIVE_PREFIX}{next_version}");
-        write_env_value(&self.env_path, &archive_name, &hex::encode(old_key))?;
-
-        let new_key = random_array::<MASTER_KEY_BYTES>();
-        write_env_value(&self.env_path, MASTER_KEY_ENV, &hex::encode(new_key))?;
-        *self.master_key.lock().expect("master key mutex poisoned") = new_key;
+        let old_key_hex = Zeroizing::new(hex::encode(old_key.as_slice()));
+        write_env_value(&self.env_path, &archive_name, &old_key_hex)?;
+        let new_key = Zeroizing::new(random_array::<MASTER_KEY_BYTES>());
+        let new_key_hex = Zeroizing::new(hex::encode(new_key.as_slice()));
+        write_env_value(&self.env_path, MASTER_KEY_ENV, &new_key_hex)?;
+        *self.master_key.lock().expect("master key mutex poisoned") = new_key.clone();
 
         Ok(RotateSummary {
             archived_as: archive_name,
             old_key_id: old_id,
-            new_key_id: key_id(&new_key),
+            new_key_id: key_id(&new_key[..]),
         })
     }
 
     /// The static X25519 private key, provisioned on first use.
-    pub fn x25519_private_key(&self) -> Result<[u8; 32]> {
+    pub fn x25519_private_key(&self) -> Result<Zeroizing<[u8; 32]>> {
         if self.raw_source {
             return Err(Ac3Error::InvalidKey(
                 "session mode requires an env-backed KeyManager to provision the static X25519 keypair."
@@ -192,23 +198,26 @@ impl KeyManager {
         if let Some(stored) = read_env_value(&self.env_path, X25519_SK_ENV) {
             return validate_master_key(&stored);
         }
-        let secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
-        let raw = secret.to_bytes();
-        write_env_value(&self.env_path, X25519_SK_ENV, &hex::encode(raw))?;
+        let generated = Zeroizing::new(random_array::<32>());
+        let secret = StaticSecret::from(*generated);
+        let raw = Zeroizing::new(secret.to_bytes());
+        let raw_hex = Zeroizing::new(hex::encode(raw.as_slice()));
+        write_env_value(&self.env_path, X25519_SK_ENV, &raw_hex)?;
         Ok(raw)
     }
 
     /// The public key matching this deployment's static X25519 key.
     pub fn x25519_public_key(&self) -> Result<[u8; 32]> {
-        let sk = StaticSecret::from(self.x25519_private_key()?);
+        let sk = StaticSecret::from(*self.x25519_private_key()?);
         Ok(PublicKey::from(&sk).to_bytes())
     }
 }
 
 /// Validate a 32-byte hex key (master or X25519 secret).
-fn validate_master_key(key_hex: &str) -> Result<[u8; MASTER_KEY_BYTES]> {
-    let raw = hex::decode(key_hex.trim())
-        .map_err(|_| Ac3Error::InvalidKey(format!("{MASTER_KEY_ENV} is not valid hexadecimal.")))?;
+fn validate_master_key(key_hex: &str) -> Result<Zeroizing<[u8; MASTER_KEY_BYTES]>> {
+    let raw = Zeroizing::new(hex::decode(key_hex.trim()).map_err(|_| {
+        Ac3Error::InvalidKey(format!("{MASTER_KEY_ENV} is not valid hexadecimal."))
+    })?);
     if raw.len() != MASTER_KEY_BYTES {
         return Err(Ac3Error::InvalidKey(format!(
             "{MASTER_KEY_ENV} must be {MASTER_KEY_BYTES} bytes ({} hex chars), got {} bytes.",
@@ -218,14 +227,15 @@ fn validate_master_key(key_hex: &str) -> Result<[u8; MASTER_KEY_BYTES]> {
     }
     let mut key = [0u8; MASTER_KEY_BYTES];
     key.copy_from_slice(&raw);
-    Ok(key)
+    Ok(Zeroizing::new(key))
 }
 
 /// All `KEY=VALUE` pairs in the `.env`, preserving order.
-fn read_env_values(env_path: &Path) -> Vec<(String, String)> {
+fn read_env_values(env_path: &Path) -> Vec<(String, Zeroizing<String>)> {
     let Ok(text) = fs::read_to_string(env_path) else {
         return Vec::new();
     };
+    let text = Zeroizing::new(text);
     let mut values = Vec::new();
     for line in text.lines() {
         let stripped = line.trim();
@@ -233,13 +243,16 @@ fn read_env_values(env_path: &Path) -> Vec<(String, String)> {
             continue;
         }
         if let Some((name, value)) = stripped.split_once('=') {
-            values.push((name.trim().to_string(), value.trim().to_string()));
+            values.push((
+                name.trim().to_string(),
+                Zeroizing::new(value.trim().to_string()),
+            ));
         }
     }
     values
 }
 
-fn read_env_value(env_path: &Path, key: &str) -> Option<String> {
+fn read_env_value(env_path: &Path, key: &str) -> Option<Zeroizing<String>> {
     read_env_values(env_path)
         .into_iter()
         .find(|(name, _)| name == key)
@@ -269,15 +282,17 @@ fn write_env_value(env_path: &Path, key: &str, value: &str) -> Result<()> {
             fs::create_dir_all(parent)?;
         }
     }
-    let mut lines: Vec<String> = if let Ok(text) = fs::read_to_string(env_path) {
+    let text = fs::read_to_string(env_path).ok().map(Zeroizing::new);
+    let mut lines = Zeroizing::new(if let Some(text) = text {
         text.lines()
             .filter(|line| !line.trim().starts_with(&format!("{key}=")))
             .map(str::to_string)
             .collect()
     } else {
         Vec::new()
-    };
+    });
     lines.push(format!("{key}={value}"));
+    let contents = Zeroizing::new(format!("{}\n", lines.join("\n")));
     let tmp_path = env_path.with_file_name(format!(
         "{}.tmp",
         env_path
@@ -291,8 +306,7 @@ fn write_env_value(env_path: &Path, key: &str, value: &str) -> Result<()> {
             .truncate(true)
             .write(true)
             .open(&tmp_path)?;
-        file.write_all(lines.join("\n").as_bytes())?;
-        file.write_all(b"\n")?;
+        file.write_all(contents.as_bytes())?;
         file.sync_all()?;
     }
     #[cfg(unix)]
@@ -304,11 +318,12 @@ fn write_env_value(env_path: &Path, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn load_or_create(env_path: &Path) -> Result<[u8; MASTER_KEY_BYTES]> {
+fn load_or_create(env_path: &Path) -> Result<Zeroizing<[u8; MASTER_KEY_BYTES]>> {
     // 1) Process environment wins (12-factor style).  Deliberately not written
     //    back to the process environment.
     if let Ok(from_env) = std::env::var(MASTER_KEY_ENV) {
         if !from_env.trim().is_empty() {
+            let from_env = Zeroizing::new(from_env);
             return validate_master_key(from_env.trim());
         }
     }
@@ -319,8 +334,9 @@ fn load_or_create(env_path: &Path) -> Result<[u8; MASTER_KEY_BYTES]> {
         }
     }
     // 3) First run: generate once and persist. Never regenerated afterwards.
-    let key = random_array::<MASTER_KEY_BYTES>();
-    write_env_value(env_path, MASTER_KEY_ENV, &hex::encode(key))?;
+    let key = Zeroizing::new(random_array::<MASTER_KEY_BYTES>());
+    let key_hex = Zeroizing::new(hex::encode(key.as_slice()));
+    write_env_value(env_path, MASTER_KEY_ENV, &key_hex)?;
     Ok(key)
 }
 
@@ -341,7 +357,7 @@ mod tests {
         let env = dir.path().join(".env");
         let km = KeyManager::new(&env).unwrap();
         let old = km.master_key();
-        let old_id = key_id(&old);
+        let old_id = key_id(&old[..]);
         let summary = km.rotate().unwrap();
         assert_eq!(summary.archived_as, "AC3_MASTER_KEY_V1");
         assert_eq!(summary.old_key_id, old_id);

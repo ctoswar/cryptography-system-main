@@ -198,6 +198,70 @@ fn classic_text_roundtrip_is_unique_and_tamper_evident() {
 }
 
 #[test]
+fn text_decrypt_errors_are_uniform_across_ciphertext_regions() {
+    let classic = Ac3Cipher::from_master(master());
+    let classic_token = classic.encrypt("same public error").unwrap();
+    let classic_parts = fields(&classic_token);
+    for index in 1..=3 {
+        let mut tampered = classic_parts.clone();
+        tampered[index] = mutate_b64(&tampered[index]);
+        let error = classic.decrypt(&tampered.join(".")).unwrap_err();
+        assert_eq!(error.to_string(), "Decryption failed.");
+    }
+
+    let fips = FipsCipher::from_master(master());
+    let fips_token = fips.encrypt("same public error").unwrap();
+    let fips_parts = fields(&fips_token);
+    for index in 1..=2 {
+        let mut tampered = fips_parts.clone();
+        tampered[index] = mutate_b64(&tampered[index]);
+        let error = fips.decrypt(&tampered.join(".")).unwrap_err();
+        assert_eq!(error.to_string(), "Decryption failed.");
+    }
+}
+
+#[test]
+fn stream_decrypt_errors_are_uniform_across_header_body_and_tag() {
+    let classic = Ac3Cipher::from_master(master());
+    let classic_blob = classic.encrypt_bytes(b"uniform stream failure", 8).unwrap();
+    for index in [10usize, CLASSIC_HEADER, classic_blob.len() - 1] {
+        let mut tampered = classic_blob.clone();
+        tampered[index] ^= 0x01;
+        let error = classic.decrypt_bytes(&tampered).unwrap_err();
+        assert_eq!(error.to_string(), "Decryption failed.");
+    }
+
+    let fips = FipsCipher::from_master(master());
+    let fips_blob = fips.encrypt_bytes(b"uniform stream failure", 8).unwrap();
+    for index in [26usize, FIPS_HEADER, fips_blob.len() - 1] {
+        let mut tampered = fips_blob.clone();
+        tampered[index] ^= 0x01;
+        let error = fips.decrypt_bytes(&tampered).unwrap_err();
+        assert_eq!(error.to_string(), "Decryption failed.");
+    }
+}
+
+#[test]
+fn secret_debug_representations_are_redacted() {
+    let key = master();
+    let key_hex = hex::encode(key);
+    let classic = Ac3Cipher::from_master(key);
+    let fips = FipsCipher::from_master(key);
+    let siv = SivCipher::from_master(key);
+    let schedule = ac3::core::KeySchedule::new(&key, &[0u8; 16], b"text").unwrap();
+
+    for debug in [
+        format!("{classic:?}"),
+        format!("{fips:?}"),
+        format!("{siv:?}"),
+        format!("{schedule:?}"),
+    ] {
+        assert!(!debug.contains(&key_hex));
+        assert!(debug.contains("[REDACTED]"));
+    }
+}
+
+#[test]
 fn classic_text_rejects_non_canonical_base64() {
     let cipher = Ac3Cipher::from_master(master());
     let token = cipher.encrypt("strict").unwrap();
@@ -634,6 +698,86 @@ fn controller_file_roundtrip_and_atomic_failure() {
         .filter(|entry| entry.file_name().to_string_lossy().starts_with(".ac3stg-"))
         .collect();
     assert!(staging.is_empty(), "staging files were left behind");
+}
+
+#[test]
+fn migration_reencrypts_archived_key_to_new_output_and_preserves_source() {
+    let _guard = env_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let env = dir.path().join(".env");
+    let original_controller = CMainController::new(&env).unwrap();
+    let plaintext = dir.path().join("input.bin");
+    let source = dir.path().join("legacy.ac3");
+    let output = dir.path().join("migrated.ac3");
+    let recovered = dir.path().join("recovered.bin");
+    let data: Vec<u8> = (0..4096).map(|i| (i * 13) as u8).collect();
+    fs::write(&plaintext, &data).unwrap();
+    original_controller
+        .encrypt_file(&plaintext, Some(&source), Mode::Classic, Some(97))
+        .unwrap();
+    let original_ciphertext = fs::read(&source).unwrap();
+
+    original_controller.key_manager().unwrap().rotate().unwrap();
+    let rotated_controller = CMainController::new(&env).unwrap();
+    rotated_controller
+        .migrate_file(&source, &output, Mode::Fips, Some(113))
+        .unwrap();
+
+    assert_eq!(fs::read(&source).unwrap(), original_ciphertext);
+    assert!(fs::read(&output).unwrap().starts_with(b"AC3F1\x01"));
+    rotated_controller
+        .decrypt_file(&output, Some(&recovered))
+        .unwrap();
+    assert_eq!(fs::read(recovered).unwrap(), data);
+}
+
+#[test]
+fn failed_migration_preserves_source_and_does_not_publish_or_overwrite_output() {
+    let _guard = env_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let controller = CMainController::new(dir.path().join(".env")).unwrap();
+    let plaintext = dir.path().join("input.bin");
+    let source = dir.path().join("source.ac3");
+    let output = dir.path().join("failed.ac3");
+    let data = b"migration must not damage the source";
+    fs::write(&plaintext, data).unwrap();
+    controller
+        .encrypt_file(&plaintext, Some(&source), Mode::Classic, Some(32))
+        .unwrap();
+    let original_ciphertext = fs::read(&source).unwrap();
+
+    assert!(CMainController::from_raw_master([0x24; 32])
+        .migrate_file(&source, &output, Mode::Fips, Some(32))
+        .is_err());
+    assert_eq!(fs::read(&source).unwrap(), original_ciphertext);
+    assert!(!output.exists());
+
+    assert!(controller
+        .migrate_file(&source, &output, Mode::Fips, Some(0))
+        .is_err());
+    assert_eq!(fs::read(&source).unwrap(), original_ciphertext);
+    assert!(!output.exists());
+
+    fs::write(&output, b"existing output").unwrap();
+    assert!(controller
+        .migrate_file(&source, &output, Mode::Fips, Some(32))
+        .is_err());
+    assert_eq!(fs::read(&source).unwrap(), original_ciphertext);
+    assert_eq!(fs::read(&output).unwrap(), b"existing output");
+
+    let staging: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(".ac3tmp-") || name.starts_with(".ac3mig-")
+        })
+        .collect();
+    assert!(
+        staging.is_empty(),
+        "migration staging files were left behind"
+    );
 }
 
 #[test]
