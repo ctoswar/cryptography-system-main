@@ -1,0 +1,64 @@
+[package]
+name = "ac3-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+ac3 = { path = "../rust/crates/ac3" }
+libfuzzer-sys = "=0.4.10"
+tempfile = "=3.10.1"
+
+[[bin]]
+name = "parse_classic"
+path = "fuzz_targets/parse_classic.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "parse_siv"
+path = "fuzz_targets/parse_siv.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "parse_session"
+path = "fuzz_targets/parse_session.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "parse_fips"
+path = "fuzz_targets/parse_fips.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "stream_classic"
+path = "fuzz_targets/stream_classic.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "stream_fips"
+path = "fuzz_targets/stream_fips.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "decrypt_text"
+path = "fuzz_targets/decrypt_text.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "decrypt_session"
+path = "fuzz_targets/decrypt_session.rs"
+test = false
+doc = false
+
+[workspace]
+members = ["."]
