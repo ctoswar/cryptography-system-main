@@ -17,6 +17,24 @@ independently audited.
 **For adversarial production data, call `cryptography`'s `Fernet` / `AESGCM`
 directly.** AC3-X is an educational artifact.
 
+## Implementations
+
+The Rust implementation is the supported one; the original Python
+implementation is retained as a deprecated reference for conformance.
+
+- **Rust (stable)** (`rust/`) — the primary implementation of the library, CLI,
+  HTTP API, and web UI using RustCrypto and Axum. It produces and consumes
+  identical envelopes and streams; cross-language interoperability is tested in
+  both directions.
+- **Python 3.11+** (`legacy/python/ac3/`, `legacy/python/cli.py`,
+  `legacy/python/app.py`) — deprecated reference implementation, kept so the
+  conformance vectors and interop harness remain reproducible.
+
+Security fixes land in Rust first; Python reference issues are addressed only
+when they affect that role. [`RUST-REWRITE.md`](RUST-REWRITE.md) records the
+parity evidence and the small set of intentional runtime deviations (for
+example, tracing to stdout instead of a rotating log file).
+
 ## Supported versions
 
 | Version | Supported |
@@ -63,11 +81,11 @@ These are documented on purpose and are not considered vulnerabilities:
 - No authenticated key exchange between distinct parties; session-mode
   handshake authentication presumes the shared master of the symmetric
   deployment. Cross-party signatures (Ed25519) are future work.
-- CPython cannot guarantee zeroization of discarded secrets (ephemeral
-  session keys).
+- Neither CPython nor the Rust implementation claims OS-level zeroization of
+  discarded secrets (ephemeral session keys); memory may persist until reused.
 - Streaming decrypt produces plaintext chunks before the final stream tag
-  verifies (inherent to streaming MACs). The reference implementation stages
-  output and commits it atomically only after the tag verifies.
+  verifies (inherent to streaming MACs). Both the Python reference and the Rust
+  controller stage output and commit it atomically only after the tag verifies.
 
 ## Mode summary (v4)
 
@@ -75,7 +93,7 @@ These are documented on purpose and are not considered vulnerabilities:
 |---|---|---|---|
 | classic | `AC3X.[n.b.t.[keyid]]` | AES-256-CTR + HMAC-SHA256 + HKDF | the thesis identity; rotation-safe |
 | siv | `AC3S.[n12.output.[keyid]]` | RFC 5297 AES-SIV-CMAC-512 | nonce-misuse resistance |
-| session | `AC3E.[epk.salt.n.body.mac.[keyid]]` | RFC 7748 X25519 + the classic core | key separation; public-key encryption |
+| session | `AC3E.[enc.n.body.mac.[keyid]]` | RFC 9180 HPKE (X25519/HKDF-SHA256) + the classic core | key separation; public-key encryption |
 | fips | `AC3F.[n12.output.[keyid]]` | FIPS 197 + SP 800-38D + SP 800-56C (+ FIPS 198-1 commitment tag) | production claims; key-committing via the v5.1 commitment tag |
 
 ## What the stream format defends against
@@ -92,3 +110,5 @@ the final tag.
 - Never commit `.env`, ciphertext samples containing real data, or logs with
   message contents (`project_logs.log` is ignored too).
 - Application logs record only sizes and outcome classes — never plaintext.
+  The Flask app uses a rotating file log; the Rust server logs through
+  `tracing` to stdout/stderr (`RUST_LOG`), with the same no-secret policy.

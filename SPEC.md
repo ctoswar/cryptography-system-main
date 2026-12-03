@@ -177,7 +177,7 @@ AC3X.ABEiM0RVZneImaq7zN3u_w.HPKtceE.KjTQlfFhYF9ldHFdAM9hFBBuI3Rhd3jkNMaOEr8r3Ws
 
 (A cross-implementation is conformant iff it reproduces these outputs
 byte-for-byte and rejects every tampered variant. The reference test suite
-asserts exactly this in `tests/test_hybrid.py`.)
+asserts exactly this in `legacy/python/tests/test_hybrid.py`.)
 
 ## 7. Changes from v2
 
@@ -257,7 +257,7 @@ envelopes and MITM substitution in the shared-master deployment. Pre-HPKE
 **Conformance:** the HPKE implementation is verified byte-for-byte against
 the RFC 9180 **Appendix A.7.1** published vectors (key derivation,
 encapsulation shared secret, key schedule, exporter secret, and all three
-exported values) — `tests/test_hpke.py`. This is an IETF-vector conformance
+exported values) — `legacy/python/tests/test_hpke.py`. This is an IETF-vector conformance
 claim, not a self-assessment.
 
 **Honest security scope — read before citing:**
@@ -291,7 +291,7 @@ because non-committing AEAD enables partitioning-oracle attacks (NDSS 2022)
 The classic pipeline performs ~5 full-buffer passes per byte (Caesar
 translate, AES-CTR, column gather + join, AES-CTR, HMAC). On CPython +
 OpenSSL this lands at **161–242 MB/s** (see
-`evaluation/results/benchmarks.json`) — CPU- and memory-bandwidth-bound, not
+`legacy/python/evaluation/results/benchmarks.json`) — CPU- and memory-bandwidth-bound, not
 algorithmically improvable without changing the layer structure or adding
 parallelism (chunk transforms are independent; the stream MAC is sequential —
 parallel execution is a documented future direction, not implemented).
@@ -356,3 +356,12 @@ classic pipeline (161-242 MB/s).
 five-layer pipeline (`AC3X`) remains unchanged as the explicitly-labeled
 custom construction - the thesis identity whose security argument is
 educational, sitting beside a core whose every operation is citable.
+
+## Reference implementations
+
+Two independent, byte-compatible implementations exist:
+
+- **Rust (stable)** - the primary implementation (`rust/`) using RustCrypto and Axum. It emits and accepts every format defined here; a black-box harness verifies Python/Rust interoperability in both directions for all modes and file streams.
+- **Python 3.11+** - the deprecated reference implementation (`legacy/python/ac3/`, `legacy/python/cli.py`, `legacy/python/app.py`). It generated the conformance vectors in this specification.
+
+The formats, domain labels, key schedule, envelopes, and stream framing above are normative and identical across both implementations. `RUST-REWRITE.md` documents the implementation mapping and the small runtime-only deviations (none affect bytes on the wire).

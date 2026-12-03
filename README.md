@@ -2,7 +2,8 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Python](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)
-![Tests](https://img.shields.io/badge/tests-211%20passing-brightgreen.svg)
+![Rust](https://img.shields.io/badge/rust-stable-000000.svg)
+![Tests](https://img.shields.io/badge/tests-211%20Python%20%C2%B7%2055%20Rust-brightgreen.svg)
 ![pip-audit](https://img.shields.io/badge/dependencies-0%20CVEs-brightgreen.svg)
 
 The **"AC3 level 5 Encryption Algorithm with Caesar Cipher and XOR Cipher"**
@@ -29,6 +30,14 @@ confidentiality path — see the honest scope note below).
 The session mode's key agreement is **RFC 9180 HPKE-conformant** — verified
 byte-for-byte against the RFC's published A.7.1 test vectors — and every design
 decision is anchored to a citable source in docs/REFERENCES.md.
+
+> **Rust is the primary implementation.** The entire system — library, CLI,
+> HTTP API, and web UI — lives under [`rust/`](rust/) with **byte-identical wire
+> formats**. Rust encrypts what Python decrypts and vice versa for every mode
+> and file stream. The original Python implementation is retained under
+> [`legacy/python/`](legacy/python/) as a deprecated reference; see
+> [`RUST-REWRITE.md`](RUST-REWRITE.md) for the change log, architecture, API
+> mapping, deviations, and verification evidence.
 
 **Thesis researchers:** Miguel Florencio F. Agapay · Duncan John D. Carpiso · Carlo R. Cobey · Leonavelle Camatog
 
@@ -60,9 +69,9 @@ implementation can reproduce byte-for-byte.
 | Files survive byte-for-byte | 100 MB random binary → exact match after decrypt, constant ~29 MB memory |
 | The spec is implementable | Byte-exact conformance vectors in `SPEC.md`, asserted by the test suite |
 | Structural attacks fail | Truncation, reordering, cross-file splicing, flag/length forgery, trailing data — all rejected by the stream MAC |
-| The v1 finding is proven | `evaluation/break_v1.py`: one known pair breaks 8/8 session messages in 0.09 ms; mask == K1⊕…⊕K5 exactly |
+| The v1 finding is proven | `legacy/python/evaluation/break_v1.py`: one known pair breaks 8/8 session messages in 0.09 ms; mask == K1⊕…⊕K5 exactly |
 | Dependencies are clean | `pip-audit`: 0 known CVEs |
-| It's fast | 100 MB file → **161/159 MB/s** encrypt/decrypt (43× v2), p50 latency 0.111 ms, reproducible via `evaluation/run_all.py` |
+| It's fast | 100 MB file → **161/159 MB/s** encrypt/decrypt (43× v2), p50 latency 0.111 ms, reproducible via `legacy/python/evaluation/run_all.py` |
 
 **Honest limits** (also in `SECURITY.md`): the Caesar/transposition layers
 add *no* provable strength — they are keyed structural whitening kept for
@@ -103,13 +112,13 @@ The repository is not just a system — it is a reproducible study. One command
 regenerates every number, table, and figure:
 
 ```bash
-pip install -r requirements.txt -r requirements-dev.txt
-python evaluation/run_all.py
+pip install -r legacy/python/requirements.txt -r legacy/python/requirements-dev.txt
+python legacy/python/evaluation/run_all.py
 ```
 
-**1. The v1 collapse, demonstrated** (`evaluation/break_v1.py`). v1 was
+**1. The v1 collapse, demonstrated** (`legacy/python/evaluation/break_v1.py`). v1 was
 reconstructed faithfully from the original thesis appendix source code
-(`evaluation/v1_reference.py`) and attacked:
+(`legacy/python/evaluation/v1_reference.py`) and attacked:
 
 - one known plaintext/ciphertext pair + the public `.env` configuration →
   **8/8 session messages broken in 0.09 ms**;
@@ -121,8 +130,8 @@ reconstructed faithfully from the original thesis appendix source code
   "layers" provided one layer of security. Boot-time key rotation was also
   demonstrated to orphan all earlier ciphertexts.
 
-**2. Performance with real methodology** (`evaluation/benchmarks.py` — 30 reps
-per cell, environment recorded in `evaluation/results/`):
+**2. Performance with real methodology** (`legacy/python/evaluation/benchmarks.py` — 30 reps
+per cell, environment recorded in `legacy/python/evaluation/results/`):
 
 | Payload | Encrypt (MB/s) | Decrypt (MB/s) |
 |---:|---:|---:|
@@ -136,7 +145,7 @@ Latency (1 KB, n=1,000): p50 **0.111 ms**, p95 0.151 ms, p99 0.200 ms.
 Constant memory at 100 MB: peak 29.4 MB encrypt / 25.2 MB decrypt (0.28×
 payload). Versus the hardened v2 pipeline (~3.7 MB/s): **43× faster**.
 
-**3. Statistical cipher profile** (`evaluation/cipher_stats.py`):
+**3. Statistical cipher profile** (`legacy/python/evaluation/cipher_stats.py`):
 
 | Metric | AC3-X | Reference |
 |---|---|---|
@@ -149,7 +158,7 @@ The bit-propagation row is the honest finding worth reading twice: stream
 modes (plain AES-CTR included) intentionally propagate no diffusion —
 bit-level "avalanche" is a block-cipher property. AC3-X matches its reference
 primitive exactly, and the thesis framing is included with the results.
-Attack regression tests (`tests/test_v1_attack.py`) keep the evidence alive
+Attack regression tests (`legacy/python/tests/test_v1_attack.py`) keep the evidence alive
 in CI: if the demo ever stops reproducing, the suite fails.
 
 **4. The writing scaffold** — `docs/thesis-outline.md` maps every artifact to
@@ -158,20 +167,45 @@ tables, an honest limitations section) for the continuation write-up.
 
 ## Setup
 
+### Rust (primary)
+
+Requires stable Rust (1.75+). The workspace is self-contained and does not need
+Python at runtime.
+
+```bash
+cd rust
+cargo build --workspace --release
+cargo test --workspace
+```
+
+Binaries land in `rust/target/release/`: `ac3` (CLI) and `ac3-server` (HTTP +
+web UI). See [`RUST-REWRITE.md`](RUST-REWRITE.md) for the full build, test, and
+interop instructions.
+
+The first run of either binary auto-creates `AC3_MASTER_KEY` in `.env` (already
+git-ignored). Keep it secret — anyone with the key can decrypt everything.
+
+### Python reference (deprecated, optional)
+
+The original Python implementation is retained only as a reference under
+[`legacy/python/`](legacy/python/). It receives no new features.
+
 ```bash
 python -m venv .venv
 .venv\Scripts\activate          # Windows:  source .venv/bin/activate elsewhere
-pip install -r requirements.txt
+pip install -r legacy/python/requirements.txt
+python -m pytest legacy/python/tests/ -q
 ```
-
-The first run auto-creates `AC3_MASTER_KEY` in `.env` (already git-ignored). Keep it secret — anyone with the key can decrypt everything.
 
 ## Usage
 
-### Web UI + API
+### Web UI + API (Python reference, deprecated)
+
+> Use the Rust `ac3-server` below for the maintained server. This entry point is
+> kept only as the reference behavior.
 
 ```bash
-python app.py
+python legacy/python/app.py
 # open http://127.0.0.1:8080
 ```
 
@@ -185,21 +219,21 @@ python app.py
 
 Uploads are capped at 64 MB (the CLI streams files of any size). Invalid or tampered input returns `400` with a reason — never a stack trace.
 
-### CLI
+### CLI (Python reference, deprecated)
 
 ```bash
-python cli.py encrypt "secret message"                      # classic (AC3X)
-python cli.py encrypt "secret message" --mode siv           # nonce-misuse-resistant
-python cli.py encrypt "secret message" --mode session       # X25519 session (self)
-python cli.py decrypt "AC3S...."                            # auto-detects the mode
-echo "from a pipe" | python cli.py encrypt -
-python cli.py encrypt-file video.mp4                        # -> video.mp4.ac3 (streams, any size)
-python cli.py decrypt-file video.mp4.ac3                    # -> video.mp4 (refuses to overwrite differing files)
-python cli.py keygen                                        # create the master key if missing
-python cli.py keygen --rotate                               # retire the active key; old data stays decryptable
+python legacy/python/cli.py encrypt "secret message"        # classic (AC3X)
+python legacy/python/cli.py encrypt "secret message" --mode siv
+python legacy/python/cli.py encrypt "secret message" --mode session
+python legacy/python/cli.py decrypt "AC3S...."              # auto-detects the mode
+echo "from a pipe" | python legacy/python/cli.py encrypt -
+python legacy/python/cli.py encrypt-file video.mp4
+python legacy/python/cli.py decrypt-file video.mp4.ac3
+python legacy/python/cli.py keygen
+python legacy/python/cli.py keygen --rotate
 ```
 
-### Library
+### Library (Python reference, deprecated)
 
 ```python
 from ac3 import AC3Cipher, CMainController, SIVTextCipher, SessionCipher
@@ -221,10 +255,43 @@ ctrl.decrypt(token)                              # auto-detects the mode
 ctrl.encrypt_file("notes.txt")                   # -> notes.txt.ac3 (chunked stream)
 ```
 
+### Rust CLI and server
+
+The Rust binaries mirror the commands, defaults, and endpoints above:
+
+```bash
+rust/target/release/ac3 encrypt "secret message"                  # classic (AC3X)
+rust/target/release/ac3 encrypt "secret" --mode session           # AC3E
+rust/target/release/ac3 encrypt-file video.mp4                    # fips (AC3F) -> video.mp4.ac3
+rust/target/release/ac3 decrypt-file video.mp4.ac3                # -> video.mp4
+rust/target/release/ac3 keygen --rotate                           # archive old key
+```
+
+```bash
+AC3_ENV_PATH=../.env rust/target/release/ac3-server
+# open http://127.0.0.1:8080  (binds 127.0.0.1 only)
+```
+
+Rust defaults match Python: `classic` for CLI text, `fips` for files and the
+server. `--env`, `--mode`, `--chunk-size`, `AC3_PORT`, `AC3_RATE_LIMIT`, and
+`AC3_ALLOWED_ORIGINS` behave identically.
+
 ## Tests
 
 ```bash
-python -m pytest tests/ -q        # 173 passed
+python -m pytest legacy/python/tests/ -q   # 211 passed (reference)
+cd rust && cargo test --workspace          # 55 passed (primary)
+```
+
+The Python suite remains the reference. The Rust workspace adds 55 tests: 29
+library/conformance tests (including RFC 5869, RFC 5297 A.1/A.2, RFC 9180
+A.7.1, and every captured Python vector), 21 adversarial integration tests
+(tamper, truncation, reorder, splice, downgrade, wrong key, rotation, atomic
+file writes), and 5 server unit tests. A black-box harness proves cross-language
+parity:
+
+```bash
+python rust/conformance/interop_check.py   # Python <-> Rust, every mode, both directions
 ```
 
 Coverage highlights: ASCII/Unicode/emoji/empty/long round-trips, all-byte-value binary round-trips, tamper detection for every envelope region, wrong-key rejection, key stability across "restarts" (the v1 regression), chunk-boundary round-trips (0 / 1 / exact / +1 / multi-chunk), structural stream attacks (bit-flip, truncate, reorder, splice, flag/length forgery, trailing data), byte-exact SPEC conformance vectors, constant-memory streaming proof, API contract tests, clobber protection, failed-decrypt atomicity (the V-1 regression), a log-leak test asserting plaintext never reaches the log — plus the v4 modes: rotation (never orphans), SIV determinism-under-nonce-reuse, session handshake authentication, key separation, and legacy-format compatibility.
@@ -251,27 +318,35 @@ others can implement and verify.
 ## Project layout
 
 ```
-ac3/                 the library
-  core.py            AC3-X pipeline (5 layers, AES-CTR engine, stream format)
-  keys.py            master key management + HKDF derivation
-  envelope.py        AC3X. text envelope codec
-  controller.py      app facade (strings, files, atomic writes)
-  exceptions.py      AC3Error hierarchy
-app.py               Flask API + web UI server
-templates/index.html single-page web UI (no build step)
-cli.py               command-line interface
-tests/               pytest suite (173 tests)
-evaluation/          research evidence (reproducible)
-  v1_reference.py    faithful v1 reconstruction from the thesis appendix
-  break_v1.py        the collapse attack demonstration
-  benchmarks.py      throughput/latency/memory with real methodology
-  cipher_stats.py    key sensitivity, entropy, chi-square, bit propagation
-  figures.py         thesis-ready PNG charts
-  run_all.py         one-command regeneration of every result
+rust/                primary implementation (library, CLI, server, UI)
+  crates/ac3/          core library (classic, SIV, FIPS, HPKE session)
+  crates/ac3-cli/      `ac3` command-line binary
+  crates/ac3-server/   Axum HTTP API + embedded web UI
+  conformance/         Python vector generator + cross-language interop harness
+  README.md            Rust quick start
+RUST-REWRITE.md      Python-to-Rust change log, parity, deviations, verification
+legacy/python/       deprecated Python reference implementation
+  ac3/                 original library
+    core.py            AC3-X pipeline (5 layers, AES-CTR engine, stream format)
+    keys.py            master key management + HKDF derivation
+    envelope.py        AC3X. text envelope codec
+    controller.py      app facade (strings, files, atomic writes)
+    exceptions.py      AC3Error hierarchy
+  app.py               Flask API + web UI server
+  templates/index.html single-page web UI (no build step)
+  cli.py               command-line interface
+  tests/               pytest suite (211 tests)
+  evaluation/          research evidence (reproducible)
+    v1_reference.py    faithful v1 reconstruction from the thesis appendix
+    break_v1.py        the collapse attack demonstration
+    benchmarks.py      throughput/latency/memory with real methodology
+    cipher_stats.py    key sensitivity, entropy, chi-square, bit propagation
+    figures.py         thesis-ready PNG charts
+    run_all.py         one-command regeneration of every result
+  requirements.txt     runtime dependencies
+  requirements-dev.txt evaluation dependencies (matplotlib, pypdf)
 docs/
   thesis-outline.md  chapter map, research questions, writing scaffold
 SPEC.md              formal AC3-X specification + conformance vectors
-requirements.txt     runtime dependencies
-requirements-dev.txt evaluation dependencies (matplotlib, pypdf)
 AC3 level 5 ... .pdf the original thesis
 ```
