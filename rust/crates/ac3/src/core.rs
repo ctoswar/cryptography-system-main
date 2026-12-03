@@ -46,8 +46,8 @@ pub const DEFAULT_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 /// Maximum stream chunk size (64 MiB).
 pub const MAX_CHUNK_SIZE: usize = 64 * 1024 * 1024;
 
-const FRAME_VERSION: u8 = 3;
-const LENGTH_SIZE: usize = 4;
+pub(crate) const FRAME_VERSION: u8 = 3;
+pub(crate) const LENGTH_SIZE: usize = 4;
 const COLUMNS: usize = 8;
 const MAC_SIZE: usize = 32;
 const NONCE_SIZE: usize = 16;

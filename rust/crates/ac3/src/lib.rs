@@ -18,6 +18,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+#[cfg(feature = "experimental-classic-ablation")]
+pub mod ablation;
 pub mod controller;
 pub mod core;
 pub mod envelope;

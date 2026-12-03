@@ -9,6 +9,10 @@ description = "AC3-X: five-layer thesis cipher + AES-256-GCM FIPS core, in Rust"
 keywords = ["cryptography", "encryption", "aes", "hkdf", "ac3"]
 categories = ["cryptography"]
 
+[features]
+default = []
+experimental-classic-ablation = []
+
 [dependencies]
 aes.workspace = true
 aes-gcm.workspace = true
@@ -30,3 +34,8 @@ hex.workspace = true
 proptest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "modes"
+harness = false
